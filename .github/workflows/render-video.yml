@@ -40,9 +40,16 @@ jobs:
           cache-dependency-path: renderer/requirements.txt
 
       - name: Cài ffmpeg và font tiếng Việt
+        timeout-minutes: 10
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
+          # Tắt cập nhật man-db (nguyên nhân hay làm apt treo nhiều phút trên runner)
+          echo 'man-db man-db/auto-update boolean false' | sudo debconf-set-selections
+          sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-noto-core
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-noto-core
+          ffmpeg -version | head -1
 
       - name: Cài thư viện Python
         run: pip install -r renderer/requirements.txt
