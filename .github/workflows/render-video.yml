@@ -1,0 +1,51 @@
+name: Render video
+
+on:
+  repository_dispatch:
+    types: [render-video]          # n8n gọi vào đây
+  workflow_dispatch:               # chạy tay để test
+    inputs:
+      video_id:
+        description: "ID video (uuid) trong bảng videos"
+        required: true
+
+concurrency:
+  group: render-${{ github.event.client_payload.video_id || inputs.video_id }}
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      VIDEO_ID: ${{ github.event.client_payload.video_id || inputs.video_id }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+      PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+      AI_API_KEY: ${{ secrets.AI_API_KEY }}
+      AI_BASE_URL: ${{ vars.AI_BASE_URL }}
+      AI_IMAGE_MODELS: ${{ vars.AI_IMAGE_MODELS }}
+      N8N_WEBHOOK_URL: ${{ secrets.N8N_WEBHOOK_URL }}
+      WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+      TTS_VOICE: ${{ vars.TTS_VOICE }}
+      TTS_RATE: ${{ vars.TTS_RATE }}
+      BRAND_COLOR: ${{ vars.BRAND_COLOR }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: renderer/requirements.txt
+
+      - name: Cài ffmpeg và font tiếng Việt
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-noto-core
+
+      - name: Cài thư viện Python
+        run: pip install -r renderer/requirements.txt
+
+      - name: Render & upload
+        run: python renderer/render.py
