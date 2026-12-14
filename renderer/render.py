@@ -384,6 +384,11 @@ def render_scene(i, scene, total, channel, tpl, work):
 
 def build_video(job, work):
     script = job["script"]
+    if script.get("style") == "motion":   # mẫu motion graphics kiểu Tình Báo Thị Trường
+        import motion
+        print("Mẫu video: tinh_bao (motion)")
+        images = motion.collect_images(script, work, gen=ai_image if AI_API_KEY else None)
+        return motion.build(script, work, images, work / "final.mp4", use_tts=True, workers=2)
     scenes = script["scenes"]
     channel = script.get("channel_name") or "Tài chính Việt"
     tpl = script.get("template") or {}
