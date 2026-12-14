@@ -108,6 +108,19 @@ def hex_rgb(h):
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
 
 
+ARROWS = {"→": "»", "⇒": "»", "➜": "»", "➡": "»", "->": "»", "=>": "»", "←": "«", "↑": "tăng", "↓": "giảm",
+          "–": "-", "—": "-", "“": '"', "”": '"', "‘": "'", "’": "'", "…": "..."}
+
+
+def clean_text(text):
+    """Đổi ký hiệu font không có (mũi tên, emoji) sang ký tự hiển thị được."""
+    s = str(text or "")
+    for k, v in ARROWS.items():
+        s = s.replace(k, v)
+    s = "".join(ch for ch in s if ord(ch) < 0x2190 or ch in "»«")  # bỏ emoji/biểu tượng lạ
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def wrap(draw, text, font, max_w):
     words, lines, cur = text.split(), [], ""
     for w in words:
@@ -252,7 +265,8 @@ def overlay_png(scene, idx, total, channel, tpl, out):
     brand = hex_rgb(tpl.get("brand_color") or BRAND) + (255,)
     white = (255, 255, 255, 255)
     kind = scene.get("type") or ("hook" if idx == 0 else "headline")
-    text = scene.get("on_screen_text", "")
+    text = clean_text(scene.get("on_screen_text", ""))
+    channel = clean_text(channel)
 
     # đầu trang: thanh tiến độ + tên kênh + ngày
     seg = (W - 140) / total
@@ -272,7 +286,7 @@ def overlay_png(scene, idx, total, channel, tpl, out):
         col = {"up": tpl.get("up_color", "#22C55E"), "down": tpl.get("down_color", "#EF4444")} \
             .get(trend)
         col = hex_rgb(col) + (255,) if col else brand
-        num = str(scene.get("number") or "").strip() or text
+        num = clean_text(scene.get("number")) or text
         size = 230 if len(num) <= 6 else (170 if len(num) <= 9 else 120)
         fnum = ImageFont.truetype(FONT_BOLD, size)
         y = 470
@@ -282,7 +296,7 @@ def overlay_png(scene, idx, total, channel, tpl, out):
             d.polygon([(cx - 55, ay + 20), (cx + 55, ay + 20), (cx, ay - 70)], fill=col)
         elif trend == "down":
             d.polygon([(cx - 55, ay - 70), (cx + 55, ay - 70), (cx, ay + 20)], fill=col)
-        label = scene.get("number_label") or text
+        label = clean_text(scene.get("number_label")) or text
         fl = ImageFont.truetype(FONT_BOLD, 58)
         for i, ln in enumerate(wrap(d, label, fl, W - 180)[:3]):
             text_center(d, y + size + 40 + i * 74, ln, fl, white)
@@ -383,7 +397,7 @@ def build_video(job, work):
         print(f"Cảnh {i + 1}/{len(scenes)}: {sc.get('on_screen_text', '')}")
         clip, speech, dur = render_scene(i, sc, len(scenes), channel, tpl, work)
         clips.append(clip)
-        chunks = chunk_text(sc["narration"])
+        chunks = chunk_text(clean_text(sc["narration"]))
         total_chars = sum(len(c) for c in chunks) or 1
         cur = t
         for c in chunks:
