@@ -924,11 +924,103 @@ def load_map():
     return polys
 
 
+SAT_URL = os.getenv("SAT_URL") or ("https://assets.science.nasa.gov/content/dam/science/esd/eo/images/bmng/"
+                                   "bmng-topography-bathymetry/december/world.topo.bathy.200412.3x21600x10800.jpg")
+SAT_SRC = Path(os.getenv("SAT_SRC") or HERE / "assets" / "bluemarble.jpg")
+SAT_LEVELS = 5
+_SAT = {}
+
+
+def sat_dir():
+    return Path(os.getenv("SAT_CACHE") or HERE / "assets" / "sat")
+
+
+def build_satellite(story):
+    """Chuẩn bị ảnh vệ tinh NASA Blue Marble (miễn phí bản quyền) đã chiếu Mercator cho vùng bản đồ cần dùng.
+    Lưu thành nhiều mức thu nhỏ (.npy) để các tiến trình con đọc chung qua memmap."""
+    beats = [b for b in story["beats"] if b.get("kind") == "map"]
+    if not beats:
+        return False
+    lons, lats = [], []
+    for b in beats:
+        for p in (b.get("from"), b.get("to"), b.get("focus")):
+            if p:
+                lons.append(lon360(p["lon"]))
+                lats.append(p["lat"])
+    lon0, lon1 = max(-29.0, min(lons) - 45), min(329.0, max(lons) + 45)
+    lat0, lat1 = -70.0, 84.0                   # đủ cao để khung dọc không lộ mép ảnh khi lùi xa
+    d = sat_dir()
+    meta_p = d / "meta.json"
+    key = [round(lon0, 1), round(lon1, 1), round(lat0, 1), round(lat1, 1)]
+    if meta_p.exists() and json.loads(meta_p.read_text()).get("key") == key:
+        return True
+    try:
+        if not SAT_SRC.exists():
+            import requests
+            SAT_SRC.parent.mkdir(parents=True, exist_ok=True)
+            print("Tải ảnh vệ tinh NASA Blue Marble...")
+            with requests.get(SAT_URL, timeout=600, stream=True) as r:
+                r.raise_for_status()
+                with open(SAT_SRC, "wb") as fh:
+                    for ch in r.iter_content(1 << 20):
+                        fh.write(ch)
+        src = cv2.imread(str(SAT_SRC), cv2.IMREAD_COLOR)
+        if src is None:
+            raise RuntimeError("không đọc được ảnh vệ tinh")
+        src = cv2.cvtColor(src, cv2.COLOR_BGR2RGB)
+    except Exception as e:
+        print("Không có ảnh vệ tinh, dùng bản đồ vector:", e)
+        return False
+    R = min(40.0, src.shape[1] / 360.0)        # điểm ảnh / độ (giới hạn để vừa bộ nhớ)
+    if src.shape[1] / 360.0 > R:
+        src = cv2.resize(src, (int(360 * R), int(180 * R)), interpolation=cv2.INTER_AREA)
+    sh, sw = src.shape[:2]
+    ppd = sw / 360.0
+    _, my0 = merc(0, lat1)
+    _, my1 = merc(0, lat0)
+    my0, my1 = float(my0), float(my1)
+    ow, oh = int((lon1 - lon0) * R), int((my1 - my0) * R)
+    xs = lon0 + (np.arange(ow) + 0.5) / R
+    cols = (((xs + 180.0) % 360.0) * ppd).astype(np.int64) % sw
+    ys = my0 + (np.arange(oh) + 0.5) / R
+    lat = np.degrees(2 * np.arctan(np.exp(np.radians(-ys))) - np.pi / 2)
+    rows = np.clip(((90.0 - lat) * ppd).astype(np.int64), 0, sh - 1)
+    img = src[rows[:, None], cols[None, :]]
+    del src
+    # chỉnh màu kiểu "ảnh vệ tinh tình báo": tối, giảm bão hoà, ngả xanh lạnh
+    gray = cv2.cvtColor(cv2.cvtColor(img, cv2.COLOR_RGB2GRAY), cv2.COLOR_GRAY2RGB)
+    img = cv2.addWeighted(img, 0.7, gray, 0.3, 0)
+    img = cv2.convertScaleAbs(img, alpha=0.62, beta=-6)
+    img = cv2.add(img, np.full_like(img, (0, 4, 10)))
+    d.mkdir(parents=True, exist_ok=True)
+    for lv in range(SAT_LEVELS):
+        np.save(d / f"L{lv}.npy", img)
+        if lv + 1 < SAT_LEVELS:
+            img = cv2.resize(img, (img.shape[1] // 2, img.shape[0] // 2), interpolation=cv2.INTER_AREA)
+    meta_p.write_text(json.dumps({"key": key, "lon0": lon0, "my0": my0, "R": R}))
+    print(f"Ảnh vệ tinh: {ow}x{oh}px, {R:.0f} px/độ, kinh độ {lon0:.0f}..{lon1:.0f}")
+    return True
+
+
+def load_satellite():
+    if "levels" in _SAT:
+        return _SAT
+    d = sat_dir()
+    if not (d / "meta.json").exists():
+        _SAT["levels"] = None
+        return _SAT
+    m = json.loads((d / "meta.json").read_text())
+    _SAT.update(m)
+    _SAT["levels"] = [np.load(d / f"L{lv}.npy", mmap_mode="r") for lv in range(SAT_LEVELS)]
+    return _SAT
+
+
 class MapBG:
-    """Nền bản đồ vệ tinh tối, camera bay theo kinh/vĩ độ."""
+    """Nền bản đồ: ảnh vệ tinh NASA (nếu có) + biên giới + viền phát sáng; camera bay theo kinh/vĩ độ."""
 
     def __init__(self, spec, beat):
         self.polys = load_map()
+        self.sat = load_satellite()
         self.hl = set(spec.get("highlight", []))
         self.keys = []
         for k in spec["camera"]:
@@ -949,7 +1041,6 @@ class MapBG:
                 x, y, lz = b[1], b[2], b[3]
             elif t > b[0] - b[4]:
                 k = e_io((t - (b[0] - b[4])) / b[4])
-                # bay: zoom đi trước một nhịp cho cảm giác "nhấc camera lên"
                 kz = e_io(clamp((t - (b[0] - b[4])) / b[4] * 1.15))
                 x, y, lz = lerp(a[1], b[1], k), lerp(a[2], b[2], k), lerp(a[3], b[3], kz)
                 break
@@ -962,21 +1053,35 @@ class MapBG:
         x, y = merc(lon360(lon), lat)
         return (float(x) - cx) * z + W / 2, (float(y) - cy) * z + H / 2, z
 
+    def satellite(self, cx, cy, z):
+        S = self.sat
+        lv = 0
+        while lv + 1 < SAT_LEVELS and z / (S["R"] / 2 ** (lv + 1)) >= 0.8:
+            lv += 1
+        img = S["levels"][lv]
+        R = S["R"] / 2 ** lv
+        s = z / R
+        pcx, pcy = (cx - S["lon0"]) * R, (cy - S["my0"]) * R
+        hw, hh = W / 2 / s + 4, H / 2 / s + 4
+        x0, x1 = int(max(0, pcx - hw)), int(min(img.shape[1], pcx + hw + 1))
+        y0, y1 = int(max(0, pcy - hh)), int(min(img.shape[0], pcy + hh + 1))
+        if x1 <= x0 or y1 <= y0:
+            f = np.empty((H, W, 3), np.uint8)
+            f[:] = OCEAN
+            return f
+        roi = np.ascontiguousarray(img[y0:y1, x0:x1])
+        M = np.float32([[s, 0, (x0 - pcx) * s + W / 2], [0, s, (y0 - pcy) * s + H / 2]])
+        return cv2.warpAffine(roi, M, (W, H), flags=cv2.INTER_LINEAR if s > 1 else cv2.INTER_AREA,
+                              borderMode=cv2.BORDER_CONSTANT, borderValue=OCEAN)
+
     def render(self, t, dur, _cam):
         cx, cy, z = self.cam(t)
-        f = np.empty((H, W, 3), np.uint8)
-        f[:] = OCEAN
-        # lưới kinh vĩ tuyến mờ
-        step = 10 if z > 6 else 20
-        for lon in range(-180, 541, step):
-            sx = int((lon - cx) * z + W / 2)
-            if 0 <= sx < W:
-                cv2.line(f, (sx, 0), (sx, H), (22, 30, 40), 1)
-        for lat in range(-80, 81, step):
-            _, my = merc(0, lat)
-            sy = int((float(my) - cy) * z + H / 2)
-            if 0 <= sy < H:
-                cv2.line(f, (0, sy), (W, sy), (22, 30, 40), 1)
+        sat = self.sat.get("levels") is not None
+        if sat:
+            f = self.satellite(cx, cy, z)
+        else:
+            f = np.empty((H, W, 3), np.uint8)
+            f[:] = OCEAN
         x0, x1 = cx - W / 2 / z, cx + W / 2 / z
         y0, y1 = cy - H / 2 / z, cy + H / 2 / z
         land, hls = [], []
@@ -992,18 +1097,22 @@ class MapBG:
             if iso in self.hl:
                 hls.append(sp)
         if land:
-            cv2.fillPoly(f, land, LAND, cv2.LINE_AA, shift=2)
-            cv2.polylines(f, land, True, BORDER, 1, cv2.LINE_AA, shift=2)
+            if sat:   # biên giới mảnh, trắng mờ trên nền vệ tinh
+                ov = f.copy()
+                cv2.polylines(ov, land, True, (235, 240, 245), 1, cv2.LINE_AA, shift=2)
+                cv2.addWeighted(ov, 0.35, f, 0.65, 0, f)
+            else:
+                cv2.fillPoly(f, land, LAND, cv2.LINE_AA, shift=2)
+                cv2.polylines(f, land, True, BORDER, 1, cv2.LINE_AA, shift=2)
         if hls:
             ov = f.copy()
             cv2.fillPoly(ov, hls, C["lime"], cv2.LINE_AA, shift=2)
-            cv2.addWeighted(ov, 0.16, f, 0.84, 0, f)
+            cv2.addWeighted(ov, 0.09 if sat else 0.16, f, 0.91 if sat else 0.84, 0, f)
             glow = np.zeros((H // 4, W // 4, 3), np.uint8)
-            small = [p // 4 for p in hls]
-            cv2.polylines(glow, small, True, C["lime"], 3, cv2.LINE_AA, shift=2)
+            cv2.polylines(glow, [p // 4 for p in hls], True, C["lime"], 3, cv2.LINE_AA, shift=2)
             glow = cv2.resize(cv2.GaussianBlur(glow, (0, 0), 3), (W, H), interpolation=cv2.INTER_LINEAR)
-            f = cv2.add(f, glow)
-            cv2.polylines(f, hls, True, C["lime"], 3, cv2.LINE_AA, shift=2)
+            f = cv2.addWeighted(f, 1.0, glow, 0.8, 0)
+            cv2.polylines(f, hls, True, C["lime"], 3 if z > 20 else 2, cv2.LINE_AA, shift=2)
         f = np.clip(f.astype(np.int16) + self.grain[..., None], 0, 255).astype(np.uint8)
         return cv2.multiply(f, vignette(), scale=1 / 255)
 
@@ -1331,7 +1440,7 @@ def _expand(spec):
         t_at = to.get("cue") or {"auto": 0.55}
         s["bg"] = {"type": "map", "highlight": spec.get("highlight", ["USA", "VNM"]), "camera": [
             {"at": 0, "lon": fr["lon"], "lat": fr["lat"], "z": spec.get("z_from", 42)},
-            {"at": r_at, "_auto": 0.22, "lon": mid["lon"], "lat": mid["lat"], "z": spec.get("z_mid", 5.4), "move": 1.5},
+            {"at": r_at, "_auto": 0.22, "lon": mid["lon"], "lat": mid["lat"], "z": spec.get("z_mid", 8.0), "move": 1.5},
             {"at": t_at, "_auto": 0.55, "lon": focus["lon"], "lat": focus["lat"], "z": spec.get("z_to", 62), "move": 1.7}]}
         E.append({"type": "pin", "lon": fr["lon"], "lat": fr["lat"], "label": fr.get("name", ""), "at": 0.25})
         E.append({"type": "route", "a": [fr["lon"], fr["lat"]], "b": [to["lon"], to["lat"]], "at": r_at, "_auto": 0.22,
@@ -1871,7 +1980,9 @@ def prepare(story, work, images, use_tts=True):
 
 def build(story, work, images, out_path, use_tts=True, workers=2, ai_keys=()):
     ensure_fonts()
-    load_map() if any((b.get("kind") == "map" or (b.get("bg") or {}).get("type") == "map") for b in story["beats"]) else None
+    if any((b.get("kind") == "map" or (b.get("bg") or {}).get("type") == "map") for b in story["beats"]):
+        load_map()
+        build_satellite(story)
     work = Path(work)
     infos = prepare(story, work, images, use_tts)
     lite = [{"words": x["words"], "speech": x["speech"]} for x in infos]
@@ -1976,6 +2087,9 @@ if __name__ == "__main__":
     work.mkdir(parents=True, exist_ok=True)
     ensure_fonts()
     images, ai_keys = collect_images(story, work)
+    if any(b.get("kind") == "map" for b in story["beats"]):
+        load_map()
+        build_satellite(story)
     if "--stills" in sys.argv:
         times = [float(x) for x in sys.argv[sys.argv.index("--stills") + 1].split(",")]
         infos = prepare(story, work, images, use_tts=False)
