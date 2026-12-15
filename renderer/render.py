@@ -387,8 +387,9 @@ def build_video(job, work):
     if script.get("style") == "motion":   # mẫu motion graphics kiểu Tình Báo Thị Trường
         import motion
         print("Mẫu video: tinh_bao (motion)")
-        images = motion.collect_images(script, work, gen=ai_image if AI_API_KEY else None)
-        return motion.build(script, work, images, work / "final.mp4", use_tts=True, workers=2)
+        images, ai_keys = motion.collect_images(script, work, gen=ai_image if AI_API_KEY else None,
+                                                pexels=pexels_image if PEXELS_KEY else None)
+        return motion.build(script, work, images, work / "final.mp4", use_tts=True, workers=2, ai_keys=ai_keys)
     scenes = script["scenes"]
     channel = script.get("channel_name") or "Tài chính Việt"
     tpl = script.get("template") or {}

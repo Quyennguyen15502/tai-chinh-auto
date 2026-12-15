@@ -442,9 +442,15 @@ class Background:
 class El:
     def __init__(self, spec, beat):
         self.s = spec
-        self.t0 = beat.when(spec.get("at", 0)) + float(spec.get("dt", 0))
+        self.beat = beat
+        self.t0 = beat.when(spec.get("at", 0), spec.get("_auto")) + float(spec.get("dt", 0))
         out = spec.get("out")
-        self.t1 = beat.dur - 0.05 if out in ("end", True) else (beat.when(out) if out is not None else None)
+        if out in ("end", True):
+            # chữ đánh máy: xoá lùi xong ngay trước chuyển cảnh; phần tử khác giữ nguyên để bị "lia" đi cùng cảnh
+            typed = spec.get("type") == "title" and spec.get("anim", "type") == "type"
+            self.t1 = beat.dur - beat.tr_out / 2 - 0.06 if typed else None
+        else:
+            self.t1 = beat.when(out) if out is not None else None
         self.x, self.y = float(spec.get("x", W / 2)), float(spec.get("y", H / 2))
         self.scale = float(spec.get("scale", 1))
 
@@ -553,6 +559,13 @@ class Photo(El):
             placeholder_image(path, spec.get("img", "?"), hash(spec.get("img")) % 99)
         self.spr = photo_sprite(path, int(spec.get("w", 600)), int(spec.get("h", 420)),
                                 spec.get("caption", ""), spec.get("cap_color", "lime"))
+        if spec.get("img") in getattr(beat, "ai_keys", ()):  # minh bạch: ảnh do AI tạo
+            lab = text_sprite("Ảnh minh họa AI", size=22, kind="semi", shadow=False)
+            im = Image.fromarray(self.spr.a)
+            bx, by = 30 + 10, 20 + 10 + int(spec.get("h", 420)) - lab.a.shape[0] - 6
+            im.alpha_composite(rounded(lab.a.shape[1] + 4, lab.a.shape[0] - 14, 6, fill=(0, 0, 0, 150)), (bx - 2, by + 7))
+            im.alpha_composite(Image.fromarray(lab.a), (bx, by))
+            self.spr = Sprite(pil_to_np(im))
         rot = float(spec.get("rot", 0))
         if rot:
             im = Image.fromarray(self.spr.a).rotate(rot, resample=Image.BICUBIC, expand=True)
@@ -616,7 +629,10 @@ class Arrow(El):
         if not lf:
             return
         pin, pout = lf
-        pts = [self.screen(cam, x, y)[:2] for x, y in self.s["pts"]]
+        raw = [self.s["pts"][0]] + [q for a, q in zip(self.s["pts"], self.s["pts"][1:]) if q != a]
+        pts = [self.screen(cam, x, y)[:2] for x, y in raw]
+        if len(pts) < 2:
+            return
         z = cam[2]
         c = col(self.s.get("color", "white"))
         th = max(2, int(5 * z))
@@ -842,6 +858,681 @@ def fake_speech(text):
     return pcm.astype(np.float32), words
 
 
+# ------------------------------------------------------------------ bản đồ
+MAP_URL = "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_admin_0_countries.geojson"
+MAP_CACHE = Path(os.getenv("MOTION_MAP") or HERE / "assets" / "ne_50m_countries.geojson")
+_MAP = None
+OCEAN = (12, 17, 24)
+LAND = (38, 43, 50)
+BORDER = (78, 86, 98)
+
+
+def merc(lon, lat):
+    lon = np.asarray(lon, dtype=np.float64)
+    lat = np.clip(np.asarray(lat, dtype=np.float64), -85, 85)
+    return lon, -np.degrees(np.log(np.tan(np.pi / 4 + np.radians(lat) / 2)))
+
+
+def lon360(lon):
+    """Bản đồ lấy Thái Bình Dương làm tâm: kinh độ < -30 cộng thêm 360."""
+    return lon + 360 if lon < -30 else lon
+
+
+def _fake_map():
+    """Bản đồ giả để chạy thử khi không tải được dữ liệu."""
+    shapes = {"USA": [(235, 49), (293, 45), (280, 25), (262, 26), (243, 32)],
+              "VNM": [(102.2, 22.4), (106.7, 22.8), (108.0, 21.5), (106.5, 19.0), (109.2, 15.0),
+                      (109.3, 11.5), (105.0, 8.6), (104.5, 10.5), (106.7, 13.5), (105.0, 18.0), (103.0, 21.0)],
+              "CHN": [(98, 42), (130, 45), (122, 30), (110, 21), (101, 22)],
+              "AUS": [(114, -22), (153, -25), (145, -38), (115, -34)]}
+    out = []
+    for iso, pts in shapes.items():
+        a = np.array(pts, dtype=np.float64)
+        x, y = merc(a[:, 0], a[:, 1])
+        p = np.stack([x, y], 1)
+        out.append((iso, p, (x.min(), y.min(), x.max(), y.max())))
+    return out
+
+
+def load_map():
+    global _MAP
+    if _MAP is not None:
+        return _MAP
+    if not MAP_CACHE.exists():
+        try:
+            import requests
+            MAP_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            r = requests.get(MAP_URL, timeout=120)
+            r.raise_for_status()
+            MAP_CACHE.write_bytes(r.content)
+        except Exception as e:
+            print("Không tải được bản đồ, dùng bản đồ giả:", e)
+    if not MAP_CACHE.exists():
+        _MAP = _fake_map()
+        return _MAP
+    polys = []
+    for f in json.loads(MAP_CACHE.read_text(encoding="utf-8"))["features"]:
+        pr = f["properties"]
+        iso = pr.get("ADM0_A3") or pr.get("ISO_A3")
+        g = f["geometry"]
+        for poly in ([g["coordinates"]] if g["type"] == "Polygon" else g["coordinates"]):
+            ring = np.array(poly[0], dtype=np.float64)
+            lon = ring[:, 0] + (360 if ring[:, 0].mean() < -30 else 0)
+            x, y = merc(lon, ring[:, 1])
+            polys.append((iso, np.stack([x, y], 1), (x.min(), y.min(), x.max(), y.max())))
+    _MAP = polys
+    return polys
+
+
+class MapBG:
+    """Nền bản đồ vệ tinh tối, camera bay theo kinh/vĩ độ."""
+
+    def __init__(self, spec, beat):
+        self.polys = load_map()
+        self.hl = set(spec.get("highlight", []))
+        self.keys = []
+        for k in spec["camera"]:
+            x, y = merc(lon360(k["lon"]), k["lat"])
+            self.keys.append((beat.when(k.get("at", 0), k.get("_auto")), float(x), float(y),
+                              math.log(float(k.get("z", 10))), float(k.get("move", 1.2))))
+        self.keys.sort()
+        rng = np.random.default_rng(11)
+        g = rng.normal(0, 1, (H // 4, W // 4)).astype(np.float32)
+        g = cv2.resize(cv2.GaussianBlur(g, (0, 0), 1.2), (W, H))
+        self.grain = np.clip(g * 3, -6, 6).astype(np.int16)
+
+    def cam(self, t):
+        c = self.keys[0]
+        x, y, lz = c[1], c[2], c[3]
+        for a, b in zip(self.keys, self.keys[1:]):
+            if t >= b[0]:
+                x, y, lz = b[1], b[2], b[3]
+            elif t > b[0] - b[4]:
+                k = e_io((t - (b[0] - b[4])) / b[4])
+                # bay: zoom đi trước một nhịp cho cảm giác "nhấc camera lên"
+                kz = e_io(clamp((t - (b[0] - b[4])) / b[4] * 1.15))
+                x, y, lz = lerp(a[1], b[1], k), lerp(a[2], b[2], k), lerp(a[3], b[3], kz)
+                break
+            else:
+                break
+        return x, y, math.exp(lz) * (1 + 0.012 * math.sin(t * 0.7))
+
+    def xy(self, lon, lat, t):
+        cx, cy, z = self.cam(t)
+        x, y = merc(lon360(lon), lat)
+        return (float(x) - cx) * z + W / 2, (float(y) - cy) * z + H / 2, z
+
+    def render(self, t, dur, _cam):
+        cx, cy, z = self.cam(t)
+        f = np.empty((H, W, 3), np.uint8)
+        f[:] = OCEAN
+        # lưới kinh vĩ tuyến mờ
+        step = 10 if z > 6 else 20
+        for lon in range(-180, 541, step):
+            sx = int((lon - cx) * z + W / 2)
+            if 0 <= sx < W:
+                cv2.line(f, (sx, 0), (sx, H), (22, 30, 40), 1)
+        for lat in range(-80, 81, step):
+            _, my = merc(0, lat)
+            sy = int((float(my) - cy) * z + H / 2)
+            if 0 <= sy < H:
+                cv2.line(f, (0, sy), (W, sy), (22, 30, 40), 1)
+        x0, x1 = cx - W / 2 / z, cx + W / 2 / z
+        y0, y1 = cy - H / 2 / z, cy + H / 2 / z
+        land, hls = [], []
+        for iso, pts, (bx0, by0, bx1, by1) in self.polys:
+            if bx1 < x0 or bx0 > x1 or by1 < y0 or by0 > y1:
+                continue
+            if (bx1 - bx0) * z < 1.5 and (by1 - by0) * z < 1.5:
+                continue
+            sp = np.empty(pts.shape, np.int32)
+            sp[:, 0] = ((pts[:, 0] - cx) * z + W / 2) * 4
+            sp[:, 1] = ((pts[:, 1] - cy) * z + H / 2) * 4
+            land.append(sp)
+            if iso in self.hl:
+                hls.append(sp)
+        if land:
+            cv2.fillPoly(f, land, LAND, cv2.LINE_AA, shift=2)
+            cv2.polylines(f, land, True, BORDER, 1, cv2.LINE_AA, shift=2)
+        if hls:
+            ov = f.copy()
+            cv2.fillPoly(ov, hls, C["lime"], cv2.LINE_AA, shift=2)
+            cv2.addWeighted(ov, 0.16, f, 0.84, 0, f)
+            glow = np.zeros((H // 4, W // 4, 3), np.uint8)
+            small = [p // 4 for p in hls]
+            cv2.polylines(glow, small, True, C["lime"], 3, cv2.LINE_AA, shift=2)
+            glow = cv2.resize(cv2.GaussianBlur(glow, (0, 0), 3), (W, H), interpolation=cv2.INTER_LINEAR)
+            f = cv2.add(f, glow)
+            cv2.polylines(f, hls, True, C["lime"], 3, cv2.LINE_AA, shift=2)
+        f = np.clip(f.astype(np.int16) + self.grain[..., None], 0, 255).astype(np.uint8)
+        return cv2.multiply(f, vignette(), scale=1 / 255)
+
+
+def tag_sprite(text, size=40, color="lime"):
+    t = text_sprite(text, size=size, kind="xb", color="white", shadow=False, max_w=700)
+    tw, th = t.a.shape[1], t.a.shape[0]
+    img = Image.new("RGBA", (tw + 30, th + 10), (0, 0, 0, 0))
+    img.alpha_composite(rounded(tw + 10, th - int(size * 0.4), 10, fill=(10, 10, 10, 225)), (10, int(size * 0.25)))
+    img.alpha_composite(rounded(8, th - int(size * 0.4), 3, fill=col(color) + (255,)), (10, int(size * 0.25)))
+    img.alpha_composite(Image.fromarray(t.a), (18, 3))
+    return Sprite(pil_to_np(img))
+
+
+class MapEl(El):
+    def lonlat(self, t):
+        bg = self.beat.bg
+        if isinstance(bg, MapBG):
+            return bg.xy(self.s["lon"], self.s["lat"], t)
+        return W / 2, H / 2, 1
+
+
+class Pin(MapEl):
+    def __init__(self, spec, beat):
+        super().__init__(spec, beat)
+        self.c = col(spec.get("color", "lime"))
+        self.tag = tag_sprite(spec["label"], spec.get("size", 40), spec.get("color", "lime")) if spec.get("label") else None
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        sx, sy, _ = self.lonlat(t)
+        if not (-200 < sx < W + 200 and -200 < sy < H + 200):
+            return
+        al = clamp(pin / 0.2) * (1 - pout)
+        ov = f.copy()
+        for ph0 in (0, 0.5):
+            ph = (pin * 0.8 + ph0) % 1
+            cv2.circle(ov, (int(sx), int(sy)), int(12 + 70 * ph), self.c, 3, cv2.LINE_AA)
+            cv2.addWeighted(ov, al * (1 - ph) * 0.8, f, 1 - al * (1 - ph) * 0.8, 0, f)
+            ov = f.copy()
+        k = e_back(pin / 0.35)
+        cv2.circle(f, (int(sx), int(sy)), max(1, int(13 * k)), self.c, -1, cv2.LINE_AA)
+        cv2.circle(f, (int(sx), int(sy)), max(1, int(13 * k)), (255, 255, 255), 3, cv2.LINE_AA)
+        if self.tag:
+            k2 = e_back((pin - 0.15) / 0.35)
+            blit(f, self.tag.a, sx, sy - 34 - self.tag.a.shape[0] / 2, k2, al * clamp(k2 * 3), spr=self.tag)
+
+
+class MapLabel(MapEl):
+    def __init__(self, spec, beat):
+        super().__init__(spec, beat)
+        self.spr = text_sprite(spec["text"], size=spec.get("size", 48), kind=spec.get("font", "black"),
+                               color=spec.get("color", "white"), shadow=True)
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        sx, sy, z = self.lonlat(t)
+        if self.s.get("min_z") and z < self.s["min_z"]:
+            return
+        if self.s.get("dot"):
+            cv2.circle(f, (int(sx), int(sy)), 7, col(self.s.get("color", "white")), -1, cv2.LINE_AA)
+            sx += self.spr.a.shape[1] / 2 + 6
+        k = e_out(pin / 0.5)
+        blit(f, self.spr.a, sx, sy + 15 * (1 - k), 1, k * (1 - pout), spr=self.spr)
+
+
+class Route(El):
+    """Đường bay cong (nét đứt) nối 2 điểm trên bản đồ."""
+
+    def sfx(self):
+        return [(self.t0, "whoosh")]
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        bg = self.beat.bg
+        if not isinstance(bg, MapBG):
+            return
+        p = e_io(pin / float(self.s.get("dur", 1.6)))
+        (ax, ay), (bx, by) = [tuple(map(float, merc(lon360(q[0]), q[1]))) for q in (self.s["a"], self.s["b"])]
+        mx, my = (ax + bx) / 2, (ay + by) / 2 - 0.22 * math.hypot(bx - ax, by - ay)
+        n = 160
+        u = np.linspace(0, p, max(2, int(n * p)))
+        xs = (1 - u) ** 2 * ax + 2 * (1 - u) * u * mx + u ** 2 * bx
+        ys = (1 - u) ** 2 * ay + 2 * (1 - u) * u * my + u ** 2 * by
+        cx, cy, z = bg.cam(t)
+        pts = np.stack([(xs - cx) * z + W / 2, (ys - cy) * z + H / 2], 1)
+        c = col(self.s.get("color", "lime"))
+        al = 1 - pout
+        for i in range(0, len(pts) - 1, 2):
+            if (i // 2) % 2 == 0:
+                cv2.line(f, tuple(map(int, pts[i])), tuple(map(int, pts[i + 1])), c, 4, cv2.LINE_AA)
+        if p < 0.999 and al > 0:
+            hx, hy = pts[-1]
+            cv2.circle(f, (int(hx), int(hy)), 16, c, 3, cv2.LINE_AA)
+            cv2.circle(f, (int(hx), int(hy)), 8, (255, 255, 255), -1, cv2.LINE_AA)
+
+
+# ------------------------------------------------------------------ thẻ báo chí
+def news_layers(source, date, headline, w=900, note=""):
+    ss = 2
+    pad = 44
+    f_src = font("xb", 30 * ss)
+    f_head = font("xb", 50 * ss)
+    f_note = font("semi_i", 24 * ss)
+    tmp = ImageDraw.Draw(Image.new("L", (8, 8)))
+    words = []
+    for chunk, c in parse_markup(headline.replace("[h]", "[y]").replace("[/h]", "[/y]"), "black"):
+        for wd in chunk.split():
+            words.append((wd, c == "yellow"))
+    maxw = (w - pad * 2) * ss
+    lines, cur, cw = [], [], 0
+    sp = tmp.textlength(" ", font=f_head)
+    for wd, hl in words:
+        ww = tmp.textlength(wd, font=f_head)
+        if cur and cw + ww > maxw:
+            lines.append(cur)
+            cur, cw = [], 0
+        cur.append((wd, hl, ww))
+        cw += ww + sp
+    lines.append(cur)
+    lh = int(50 * ss * 1.3)
+    top = pad * ss + 30 * ss + 34 * ss
+    h = top + lh * len(lines) + (40 * ss if note else 0) + pad * ss
+    card = Image.new("RGBA", (w * ss + 60 * ss, h + 60 * ss), (0, 0, 0, 0))
+    ox, oy = 30 * ss, 24 * ss
+    sh = rounded(w * ss, h, 14 * ss, fill=(0, 0, 0, 170), ss=1).filter(ImageFilter.GaussianBlur(14 * ss))
+    card.alpha_composite(sh, (ox, oy + 14 * ss))
+    card.alpha_composite(rounded(w * ss, h, 14 * ss, fill=(246, 244, 238, 255), ss=1), (ox, oy))
+    d = ImageDraw.Draw(card)
+    d.rectangle((ox, oy, ox + 12 * ss, oy + h), fill=C["lime"] + (255,))
+    d.text((ox + pad * ss, oy + pad * ss - 6 * ss), source.upper(), font=f_src, fill=(20, 20, 20, 255))
+    sw = tmp.textlength(source.upper(), font=f_src)
+    d.text((ox + pad * ss + sw + 18 * ss, oy + pad * ss - 6 * ss), "•  " + date, font=f_src, fill=(120, 120, 120, 255))
+    d.line((ox + pad * ss, oy + pad * ss + 44 * ss, ox + w * ss - pad * ss, oy + pad * ss + 44 * ss),
+           fill=(200, 200, 200, 255), width=2 * ss)
+    text = Image.new("RGBA", card.size, (0, 0, 0, 0))
+    dt = ImageDraw.Draw(text)
+    boxes = []
+    y = oy + top
+    for ln in lines:
+        x = ox + pad * ss
+        run = None
+        for wd, hl, ww in ln:
+            dt.text((x, y), wd, font=f_head, fill=(15, 15, 15, 255))
+            if hl:
+                if run and run[2] >= x - sp - 2:
+                    run[2] = x + ww
+                else:
+                    run = [x - 6 * ss, y + 8 * ss, x + ww + 6 * ss, y + lh - 4 * ss]
+                    boxes.append(run)
+                run[2] = x + ww + 6 * ss
+            else:
+                run = None
+            x += ww + sp
+        y += lh
+    if note:
+        dt.text((ox + pad * ss, y + 6 * ss), note, font=f_note, fill=(120, 120, 120, 255))
+    size = (card.width // ss, card.height // ss)
+    return (pil_to_np(card.resize(size, Image.LANCZOS)), pil_to_np(text.resize(size, Image.LANCZOS)),
+            [[v / ss for v in b] for b in boxes])
+
+
+class News(El):
+    def __init__(self, spec, beat):
+        super().__init__(spec, beat)
+        self.card, self.text, self.boxes = news_layers(spec.get("source", ""), spec.get("date", ""), spec["headline"],
+                                                      int(spec.get("w", 900)), spec.get("note", ""))
+        self.rot = float(spec.get("rot", 0))
+        self.done = None
+
+    def sfx(self):
+        return [(self.t0, "paper")]
+
+    def compose(self, p):
+        if p >= 1 and self.done is not None:
+            return self.done
+        a = self.card.copy()
+        for x0, y0, x1, y1 in self.boxes:
+            xe = x0 + (x1 - x0) * p
+            if xe > x0 + 1:
+                cv2.rectangle(a, (int(x0), int(y0)), (int(xe), int(y1)), C["lime"] + (255,), -1)
+        al = self.text[..., 3:4].astype(np.float32) / 255
+        a[..., :3] = (a[..., :3] * (1 - al) + self.text[..., :3] * al).astype(np.uint8)
+        a[..., 3] = np.maximum(a[..., 3], self.text[..., 3])
+        if self.rot:
+            h, w = a.shape[:2]
+            M = cv2.getRotationMatrix2D((w / 2, h / 2), self.rot, 1)
+            a = cv2.warpAffine(a, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+        if p >= 1:
+            self.done = a
+        return a
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        sx, sy, z = self.screen(cam)
+        k = e_back(pin / 0.5, 1.2)
+        hp = e_io((pin - 0.45) / 0.55)
+        a = self.compose(hp)
+        blit(f, a, sx, sy + 160 * (1 - k), z * self.scale * (0.9 + 0.1 * k), clamp(pin / 0.15) * (1 - pout))
+
+
+# ------------------------------------------------------------------ nhân vật
+def avatar_sprite(path, size, flag=None, ring="lime"):
+    ss = 2
+    s = size * ss
+    img = Image.new("RGBA", (s + 40 * ss, s + 40 * ss), (0, 0, 0, 0))
+    ox = oy = 20 * ss
+    mask = Image.new("L", (s, s), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, s - 1, s - 1), fill=255)
+    if path and Path(path).exists():
+        ph = Image.open(path).convert("RGB")
+        side = min(ph.width, ph.height)
+        l = (ph.width - side) // 2
+        t = int((ph.height - side) * 0.2)
+        face = ph.crop((l, t, l + side, t + side)).resize((s, s), Image.LANCZOS)
+    else:  # hình bóng người khi không có ảnh được phép dùng
+        face = Image.new("RGB", (s, s), (48, 52, 58))
+        d = ImageDraw.Draw(face)
+        for i in range(s):
+            v = int(70 - 30 * i / s)
+            d.line((0, i, s, i), fill=(v, v + 4, v + 10))
+        d.ellipse((s * .33, s * .18, s * .67, s * .52), fill=(150, 156, 165))
+        d.ellipse((s * .14, s * .58, s * .86, s * 1.25), fill=(150, 156, 165))
+    sh = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    ImageDraw.Draw(sh).ellipse((ox, oy + 14 * ss, ox + s, oy + s + 14 * ss), fill=(0, 0, 0, 170))
+    img.alpha_composite(sh.filter(ImageFilter.GaussianBlur(12 * ss)))
+    img.paste(face, (ox, oy), mask)
+    ImageDraw.Draw(img).ellipse((ox, oy, ox + s - 1, oy + s - 1), outline=col(ring) + (255,), width=7 * ss)
+    out = img.resize((img.width // ss, img.height // ss), Image.LANCZOS)
+    if flag:
+        fl = Image.fromarray(flag_sprite(flag, int(size * 0.3)).a)
+        out.alpha_composite(fl, (int(20 + size * 0.68), int(20 + size * 0.7)))
+    return Sprite(pil_to_np(out))
+
+
+class Profile(El):
+    def __init__(self, spec, beat):
+        super().__init__(spec, beat)
+        size = int(spec.get("size", 360))
+        self.av = avatar_sprite(beat.images.get(spec.get("img")), size, spec.get("flag"), spec.get("ring", "lime"))
+        self.name = text_sprite(spec.get("name", ""), size=spec.get("name_size", 50), kind="black",
+                                color=spec.get("name_color", "lime"), max_w=size + 200)
+        self.role = text_sprite(spec.get("role", ""), size=spec.get("role_size", 32), kind="semi_i", max_w=size + 220) \
+            if spec.get("role") else None
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        sx, sy, z = self.screen(cam)
+        k = e_back(pin / 0.45, 1.6)
+        al = clamp(pin / 0.12) * (1 - pout)
+        blit(f, self.av.a, sx, sy, z * self.scale * (0.5 + 0.5 * k), al, spr=self.av)
+        y = sy + self.av.a.shape[0] * 0.5 * z - 6
+        k2 = e_out((pin - 0.2) / 0.4)
+        blit(f, self.name.a, sx, y + self.name.a.shape[0] * 0.5 + 18 * (1 - k2), z, al * k2, spr=self.name)
+        if self.role:
+            k3 = e_out((pin - 0.35) / 0.4)
+            blit(f, self.role.a, sx, y + self.name.a.shape[0] * 0.95 + self.role.a.shape[0] * 0.4, z, al * k3, spr=self.role)
+
+
+ELEMENTS.update({"pin": Pin, "maplabel": MapLabel, "route": Route, "news": News, "profile": Profile})
+
+
+# ------------------------------------------------------------------ bố cục dựng sẵn (cho AI viết kịch bản)
+def _auto(i, n, lo=0.12, hi=0.8):
+    return lo + (hi - lo) * (i / max(1, n - 1) if n > 1 else 0.3)
+
+
+def _cue(d, i, n, lo=0.12, hi=0.8):
+    """at = từ khoá AI chọn; nếu không có / không khớp thì rải đều theo thời lượng câu thoại"""
+    return {"at": d.get("cue") or {"auto": _auto(i, n, lo, hi)}, "_auto": _auto(i, n, lo, hi)}
+
+
+def _bg(spec, default=None):
+    if spec.get("bg"):
+        return spec["bg"]
+    if spec.get("bg_img"):
+        return {"type": "image", "img": spec["bg_img"], "dim": spec.get("dim", 0.36)}
+    return default or {"type": "grid"}
+
+
+def expand(spec):
+    try:
+        return _expand(spec)
+    except Exception as e:  # AI viết sai cấu trúc -> lùi về tiêu đề đơn giản, không làm hỏng cả video
+        print(f"  ! beat kind={spec.get('kind')} lỗi ({e}); dùng headline")
+        words = re.sub(r"\[/?\w+\]", "", str(spec.get("title") or spec.get("narration", ""))).split()
+        return _expand({"kind": "headline", "narration": spec.get("narration", ""), "enter": spec.get("enter", "whip"),
+                        "title": " ".join(words[:8]).upper()})
+
+
+def _expand(spec):
+    kind = spec.get("kind")
+    if not kind or spec.get("elements"):
+        return spec
+    s = {k: v for k, v in spec.items()}
+    E = []
+    title = spec.get("title")
+
+    def T(text, y, size=84, **kw):
+        e = {"type": "title", "text": text, "y": y, "size": size, "at": kw.pop("at", 0.0)}
+        e.update(kw)
+        E.append(e)
+
+    if kind == "map":
+        fr, to = spec["from"], spec["to"]
+        fx, tx = lon360(fr["lon"]), lon360(to["lon"])
+        focus = spec.get("focus") or {"lon": to["lon"] + 2.2, "lat": to["lat"] - 4.5}
+        mid = {"lon": (fx + tx) / 2, "lat": max(fr["lat"], to["lat"]) + 4}
+        r_at = spec.get("route_cue") or {"auto": 0.22}
+        t_at = to.get("cue") or {"auto": 0.55}
+        s["bg"] = {"type": "map", "highlight": spec.get("highlight", ["USA", "VNM"]), "camera": [
+            {"at": 0, "lon": fr["lon"], "lat": fr["lat"], "z": spec.get("z_from", 42)},
+            {"at": r_at, "_auto": 0.22, "lon": mid["lon"], "lat": mid["lat"], "z": spec.get("z_mid", 5.4), "move": 1.5},
+            {"at": t_at, "_auto": 0.55, "lon": focus["lon"], "lat": focus["lat"], "z": spec.get("z_to", 62), "move": 1.7}]}
+        E.append({"type": "pin", "lon": fr["lon"], "lat": fr["lat"], "label": fr.get("name", ""), "at": 0.25})
+        E.append({"type": "route", "a": [fr["lon"], fr["lat"]], "b": [to["lon"], to["lat"]], "at": r_at, "_auto": 0.22,
+                  "dur": 2.2})
+        E.append({"type": "pin", "lon": to["lon"], "lat": to["lat"], "label": to.get("name", ""), "at": t_at,
+                  "_auto": 0.55, "dt": 0.9})
+        if "VNM" in spec.get("highlight", ["USA", "VNM"]):
+            E.append({"type": "maplabel", "text": "VIỆT NAM", "lon": 107.4, "lat": 13.0, "size": 50, "color": "lime",
+                      "at": t_at, "_auto": 0.55, "dt": 1.2})
+            for nm, lo, la in (("QĐ. Hoàng Sa", 111.6, 16.5), ("QĐ. Trường Sa", 114.0, 9.8)):
+                E.append({"type": "maplabel", "text": nm, "lon": lo, "lat": la, "size": 26, "font": "xbi",
+                          "color": "white", "dot": True, "min_z": 25, "at": t_at, "_auto": 0.55, "dt": 1.4})
+        if title:
+            T(title, 330, spec.get("size", 78), out="end")
+        if spec.get("sub"):
+            E.append({"type": "title", "text": spec["sub"], "y": 1560, "size": 56, "anim": "rise",
+                      **_cue({"cue": spec.get("sub_cue")}, 1, 2, 0.5, 0.75)})
+
+    elif kind == "headline":
+        s["bg"] = _bg(spec)
+        if spec.get("tag"):
+            E.append({"type": "tag", "top": "THỰC HIỆN BỞI", "text": spec["tag"], "y": 560, "at": 0.1})
+        T(title, spec.get("y", 820), spec.get("size", 90), out="end", cps=spec.get("cps", 45))
+        if spec.get("sub"):
+            E.append({"type": "title", "text": spec["sub"], "y": spec.get("y", 820) + 260, "size": 60,
+                      "anim": "rise", **_cue({"cue": spec.get("sub_cue")}, 1, 2)})
+        if spec.get("stamp"):
+            st = spec["stamp"]
+            E.append({"type": "stamp", "text": st["text"], "color": st.get("color", "red"), "x": 770, "y": 520,
+                      "rot": 8, **_cue(st, 0, 2, 0.2, 0.5)})
+        if spec.get("flags"):
+            a, b = spec["flags"][:2]
+            E.append({"type": "flag", "kind": a, "x": 300, "y": 1340, "w": 220, "at": 0.3})
+            E.append({"type": "flag", "kind": b, "x": 780, "y": 1340, "w": 220, "at": 0.45})
+            E.append({"type": "arrow", "pts": [[430, 1340], [650, 1340]], "color": "lime", "dash": True,
+                      **_cue({"cue": spec.get("arrow_cue")}, 1, 2, 0.4, 0.7)})
+
+    elif kind == "news":
+        s["bg"] = _bg(spec)
+        cards = spec.get("cards", [])[:3]
+        n = len(cards)
+        if title:
+            T(title, 360, spec.get("size", 64), out="end")
+        y0 = 980 if n == 1 else (780 if n == 2 else 680)
+        step = 400 if n == 2 else 330
+        for i, c in enumerate(cards):
+            E.append({"type": "news", "source": c.get("source", ""), "date": c.get("date", ""),
+                      "headline": c["headline"], "note": c.get("note", ""), "x": 540 + (25 if i % 2 else -20),
+                      "y": y0 + i * step, "rot": (-2.2 if i % 2 == 0 else 1.8), **_cue(c, i, n, 0.05, 0.6)})
+
+    elif kind == "flow":
+        s["bg"] = _bg(spec)
+        ce = spec["center"]
+        ch = spec.get("children", [])[:3]
+        n = len(ch)
+        xs = [290, 790] if n == 2 else ([540] if n == 1 else [190, 540, 890])
+        bw = 420 if n <= 2 else 300
+        first = ch[0].get("cue") if ch else None
+        s["camera"] = [{"at": 0, "x": 540, "y": 760, "z": 1.22},
+                       {"at": first or {"auto": 0.35}, "_auto": 0.35, "x": 540, "y": 960, "z": 1.0, "move": 0.7}]
+        E.append({"type": "box", "caption": ce.get("caption", ""), "label": ce["label"], "x": 540, "y": 760, "w": 600,
+                  "size": ce.get("size", 62), "flags": ce.get("flags", []), "color": ce.get("color", "lime"), "at": 0.15})
+        for i, c in enumerate(ch):
+            cu = _cue(c, i, n, 0.35, 0.8)
+            E.append({"type": "arrow", "pts": [[540, 900], [540, 990], [xs[i], 990], [xs[i], 1080]], **cu})
+            E.append({"type": "box", "caption": c.get("caption", ""), "label": c["label"], "x": xs[i], "y": 1190,
+                      "w": bw, "size": c.get("size", 96 if len(c["label"]) <= 4 else 58), "color": c.get("color", "lime"),
+                      "label_color": c.get("label_color"), **cu, "dt": 0.25})
+        if spec.get("note"):
+            E.append({"type": "title", "text": spec["note"], "font": "semi_i", "y": 1450, "size": 34, "color": "gray",
+                      "anim": "rise", **_cue({"cue": spec.get("note_cue")}, 1, 2, 0.5, 0.9)})
+        if title:
+            T(title, 470, spec.get("size", 60), out="end")
+
+    elif kind == "number":
+        s["bg"] = _bg(spec)
+        if title:
+            T(title, 520, spec.get("size", 66), out="end")
+        E.append({"type": "number", "value": spec["value"], "dec": spec.get("dec", 0), "prefix": spec.get("prefix", ""),
+                  "suffix": spec.get("suffix", ""), "y": 880, "size": spec.get("value_size", 230),
+                  "color": spec.get("color", "lime"), "label": spec.get("label"), "label_size": 54,
+                  **_cue({"cue": spec.get("cue")}, 0, 2, 0.15, 0.5)})
+        if spec.get("sub"):
+            E.append({"type": "title", "text": spec["sub"], "y": 1250, "size": 104, "anim": "pop",
+                      **_cue({"cue": spec.get("sub_cue")}, 1, 2, 0.15, 0.6)})
+        if spec.get("flags"):
+            for i, fk in enumerate(spec["flags"][:2]):
+                E.append({"type": "flag", "kind": fk, "x": 400 + 280 * i, "y": 1500, "w": 170, "at": 0.5 + 0.15 * i})
+
+    elif kind == "bars":
+        s["bg"] = _bg(spec)
+        if title:
+            T(title, 400, spec.get("size", 64), out="end")
+        items = spec["items"]
+        n = len(items)
+        its = []
+        for i, it in enumerate(items):
+            d = dict(it)
+            d["at"] = it.get("cue") or {"auto": _auto(i, n, 0.1, 0.75)}
+            its.append(d)
+        E.append({"type": "bars", "x": 540, "y": 1040, "w": 900, "h": 900, "unit": spec.get("unit", "%"),
+                  "dec": spec.get("dec", 1), "max": spec.get("max", max(i["value"] for i in items)), "at": 0.1,
+                  "items": its})
+        if spec.get("note"):
+            E.append({"type": "title", "text": spec["note"], "font": "semi_i", "y": 1660, "size": 32, "color": "gray",
+                      "anim": "rise", "at": 0.6})
+
+    elif kind == "compare":
+        s["bg"] = _bg(spec)
+        L, R = spec["left"], spec["right"]
+        lc, rc = _cue(L, 0, 2, 0.05, 0.5), _cue(R, 1, 2, 0.05, 0.5)
+        E.append({"type": "box", "caption": L.get("caption", ""), "label": L["label"], "x": 290, "y": 560, "w": 400,
+                  "size": 110, "color": L.get("color", "lime"), **lc})
+        E.append({"type": "title", "text": "VS", "y": 575, "size": 56, "color": "gray", "anim": "pop", **lc, "dt": 0.4})
+        if L.get("note"):
+            E.append({"type": "title", "text": L["note"], "font": "xbi", "color": L.get("color", "lime"), "x": 290,
+                      "y": 820, "size": 46, "max_w": 420, "anim": "rise", **lc, "dt": 0.6})
+        E.append({"type": "box", "caption": R.get("caption", ""), "label": R["label"], "x": 790, "y": 560, "w": 400,
+                  "size": 110, "color": R.get("color", "red"), **rc})
+        if R.get("note"):
+            E.append({"type": "title", "text": R["note"], "font": "xbi", "color": R.get("color", "red"), "x": 790,
+                      "y": 820, "size": 46, "max_w": 420, "anim": "rise", **rc, "dt": 0.6})
+        if spec.get("people"):
+            pp = spec["people"]
+            E.append({"type": "people", "n": pp.get("n", 10), "cols": 5, "x": 540, "y": 1280, "size": 92,
+                      "spacing": 150, "at": pp.get("cue") or {"auto": 0.3}, "_auto": 0.3,
+                      "alt_at": pp.get("alt_cue") or {"auto": 0.7}, "alt_n": pp.get("alt_n", 6)})
+
+    elif kind == "profiles":
+        s["bg"] = _bg(spec)
+        ps = spec.get("people", [])[:2]
+        n = len(ps)
+        if title:
+            T(title, 400, spec.get("size", 66), out="end")
+        xs, size = ([540], 440) if n == 1 else ([270, 810], 310)
+        for i, p in enumerate(ps):
+            E.append({"type": "profile", "name": p["name"], "role": p.get("role", ""), "img": p.get("img"),
+                      "flag": p.get("flag"), "x": xs[i], "y": 900, "size": size, **_cue(p, i, n, 0.05, 0.45)})
+        if spec.get("between") and n == 2:
+            E.append({"type": "title", "text": spec["between"], "y": 905, "size": 34, "color": "lime", "anim": "pop", "max_w": 200,
+                      **_cue({"cue": spec.get("between_cue")}, 1, 2, 0.3, 0.55)})
+        if spec.get("note"):
+            E.append({"type": "title", "text": spec["note"], "y": 1420, "size": 56, "anim": "rise", "max_w": 960,
+                      **_cue({"cue": spec.get("note_cue")}, 1, 2, 0.4, 0.75)})
+
+    elif kind == "photos":
+        s["bg"] = _bg(spec)
+        if spec.get("tag"):
+            T(f"[g]{spec['tag']}", 390, 150, anim="pop", at=0.05)
+        if title:
+            T(title, 620, spec.get("size", 80), out="end", at=0.1)
+        ph = spec.get("photos", [])[:2]
+        n = len(ph)
+        lay = [(540, 1180, 820, 560, -2)] if n == 1 else [(330, 1040, 520, 380, -4), (760, 1500, 440, 300, 5)]
+        for i, p in enumerate(ph):
+            x, y, w, h, r = lay[i]
+            E.append({"type": "photo", "img": p["img"], "caption": p.get("caption", ""), "x": x, "y": y, "w": w, "h": h,
+                      "rot": r, **_cue(p, i, n, 0.2, 0.6)})
+        if spec.get("stamp"):
+            st = spec["stamp"]
+            E.append({"type": "stamp", "text": st["text"], "color": st.get("color", "lime"), "x": 790, "y": 990,
+                      "rot": 8, "size": 70, **_cue(st, 1, 2, 0.4, 0.8)})
+
+    elif kind == "list":
+        s["bg"] = _bg(spec)
+        if spec.get("tag"):
+            T(f"[g]{spec['tag']}", 390, 150, anim="pop", at=0.05)
+        if title:
+            T(title, 580, spec.get("size", 90), at=0.1, out="end")
+        if spec.get("value") is not None:
+            E.append({"type": "number", "value": spec["value"], "dec": spec.get("dec", 0), "suffix": spec.get("suffix", ""),
+                      "prefix": spec.get("prefix", ""), "y": 880, "size": 250, "color": spec.get("color", "lime"),
+                      "label": spec.get("label"), **_cue({"cue": spec.get("cue")}, 0, 2, 0.15, 0.4)})
+        items = spec.get("items", [])[:3]
+        n = len(items)
+        xs = {1: [540], 2: [300, 780], 3: [190, 540, 890]}.get(n, [])
+        for i, it in enumerate(items):
+            E.append({"type": "box", "label": it["label"], "caption": it.get("caption", ""), "color": it.get("color", "white"),
+                      "label_color": it.get("color", "white"), "x": xs[i], "y": 1400, "w": 300 if n == 3 else 420,
+                      "size": 46, **_cue(it, i, n, 0.45, 0.8)})
+        if spec.get("note"):
+            E.append({"type": "title", "text": spec["note"], "font": "xbi", "y": 1600, "size": 46, "anim": "rise",
+                      **_cue({"cue": spec.get("note_cue")}, 1, 2, 0.6, 0.85)})
+
+    elif kind == "cta":
+        s["bg"] = _bg(spec)
+        T(title or "ĐIỀU CẦN THEO DÕI", 470, spec.get("size", 72), color="lime")
+        if spec.get("box"):
+            b = spec["box"]
+            E.append({"type": "box", "caption": b.get("caption", ""), "label": b["label"], "label_color": "white",
+                      "color": b.get("color", "red"), "x": 540, "y": 770, "w": 780, "size": 64, **_cue(b, 0, 2, 0.1, 0.4)})
+        E.append({"type": "title", "text": f"THEO DÕI\n[g]{spec.get('channel', 'TÀI CHÍNH VIỆT').upper()}", "y": 1180,
+                  "size": 100, "anim": "pop", **_cue({"cue": spec.get("channel_cue")}, 1, 2, 0.4, 0.6)})
+        E.append({"type": "title", "text": spec.get("note", "Thông tin tham khảo, không phải khuyến nghị đầu tư"),
+                  "font": "semi", "y": 1640, "size": 28, "color": "gray", "anim": "rise", "at": {"auto": 0.5}, "_auto": 0.5})
+    else:
+        raise ValueError(f"kind lạ: {kind}")
+    s["elements"] = E
+    return s
+
+
 # ------------------------------------------------------------------ beat
 def norm(s):
     s = s.lower()
@@ -849,40 +1540,47 @@ def norm(s):
 
 
 class Beat:
-    def __init__(self, i, spec, words, speech_dur, images, work):
+    def __init__(self, i, spec, words, speech, images, work, ai_keys=(), tr_out=0.0):
+        spec = expand(spec)
         self.i, self.spec, self.words, self.images, self.work = i, spec, words, images, work
-        self.dur = max(float(spec.get("min_dur", 0)), LEAD + speech_dur + float(spec.get("tail", TAIL)))
+        self.ai_keys = set(ai_keys)
+        self.speech = speech
+        self.tr_out = tr_out
+        self.dur = max(float(spec.get("min_dur", 0)), LEAD + speech + float(spec.get("tail", TAIL)))
         self.text = spec["narration"]
-        self.bg = Background(spec.get("bg", {"type": "grid"}), images)
+        self.enter = spec.get("enter", "whip") if i > 0 else spec.get("enter", "none")
+        bgs = spec.get("bg", {"type": "grid"})
+        self.bg = MapBG(bgs, self) if bgs.get("type") == "map" else Background(bgs, images)
         cams = spec.get("camera") or [{"at": 0, "x": W / 2, "y": H / 2, "z": 1}]
-        self.cams = sorted([(self.when(c.get("at", 0)), float(c.get("x", W / 2)), float(c.get("y", H / 2)),
+        self.cams = sorted([(self.when(c.get("at", 0), c.get("_auto")), float(c.get("x", W / 2)), float(c.get("y", H / 2)),
                              float(c.get("z", 1)), float(c.get("move", 0.6))) for c in cams])
         self.drift = float(spec.get("drift", 0.035))
-        self.els = []
-        for e in spec.get("elements", []):
-            self.els.append(ELEMENTS[e["type"]](e, self))
+        self.els = [ELEMENTS[e["type"]](e, self) for e in spec.get("elements", [])]
         self.shakes = [el.t0 for el in self.els if isinstance(el, Stamp)]
 
-    def when(self, at):
-        """Số giây, hoặc từ khoá trong câu thoại ('0%' / 'Mỹ#2')."""
+    def when(self, at, auto=None):
+        """Số giây | {'auto': phần trăm câu thoại} | từ khoá trong câu thoại ('0%', 'Mỹ#2')."""
         if isinstance(at, (int, float)):
             return float(at)
+        if isinstance(at, dict):
+            return LEAD + self.speech * float(at.get("auto", 0.3))
         if at in (None, "start"):
             return 0.0
         if at == "end":
             return self.dur - 0.05
-        key, nth = (at.split("#") + ["1"])[:2]
+        key, nth = (str(at).split("#") + ["1"])[:2]
         key = norm(key).split()
         ws = [norm(w[2]) for w in self.words]
         hits = 0
         for i in range(len(ws)):
-            if ws[i:i + len(key)] and all(ws[i + j].startswith(key[j]) if i + j < len(ws) else False
-                                          for j in range(len(key))):
+            if key and all(i + j < len(ws) and ws[i + j].startswith(key[j]) for j in range(len(key))):
                 hits += 1
-                if hits == int(nth):
+                if hits == int(nth or 1):
                     return LEAD + self.words[i][0]
+        if auto is not None:
+            return LEAD + self.speech * float(auto)
         print(f"  ! không thấy từ khoá '{at}' trong beat {self.i + 1}")
-        return 0.0
+        return LEAD + 0.2
 
     def camera(self, t):
         c = self.cams[0]
@@ -917,44 +1615,6 @@ class Beat:
         for el in self.els:
             out += el.sfx()
         return out
-
-
-# ------------------------------------------------------------------ chuyển cảnh
-def whip(f, k, direction=-1):
-    """k: 0..1 độ dịch (1 = ra hẳn). Nhoè ngang theo tốc độ."""
-    dx = direction * W * 0.9 * k
-    M = np.float32([[1, 0, dx], [0, 1, 0]])
-    g = cv2.warpAffine(f, M, (W, H), borderMode=cv2.BORDER_CONSTANT, borderValue=C["bg"])
-    blur = int(10 + 150 * math.sin(math.pi * min(1, k * 1.3 + 0.1)))
-    return cv2.blur(g, (blur, 1)) if blur > 2 else g
-
-
-def zoom_tf(f, s, blur):
-    M = cv2.getRotationMatrix2D((W / 2, H / 2), 0, s)
-    g = cv2.warpAffine(f, M, (W, H), borderMode=cv2.BORDER_REFLECT)
-    return cv2.GaussianBlur(g, (0, 0), blur) if blur > 0.3 else g
-
-
-def apply_transitions(f, fi, nframes, enter, exit_):
-    if fi < TRANS_F:
-        k = 1 - fi / TRANS_F
-        if enter == "whip":
-            f = whip(f, e_out(k) * 0.9 if k > 0 else 0, direction=+1)
-        elif enter == "zoom":
-            f = zoom_tf(f, 1 - 0.25 * k ** 2, 10 * k)
-        elif enter == "flash":
-            a = k ** 1.5
-            f = cv2.addWeighted(f, 1 - a, np.full_like(f, 255), a, 0)
-    j = nframes - 1 - fi
-    if j < TRANS_F:
-        k = 1 - j / TRANS_F
-        if exit_ == "whip":
-            f = whip(f, k ** 2 * 0.9, direction=-1)
-        elif exit_ == "zoom":
-            f = zoom_tf(f, 1 + 0.6 * k ** 2, 12 * k ** 2)
-        elif exit_ == "flash":
-            f = cv2.addWeighted(f, 1 - 0.5 * k ** 2, np.full_like(f, 255), 0.5 * k ** 2, 0)
-    return f
 
 
 # ------------------------------------------------------------------ âm thanh
@@ -1001,6 +1661,12 @@ def synth(kind):
         body = np.sin(2 * np.pi * (55 + 60 * np.exp(-t * 30)) * t) * np.exp(-t * 9)
         hit = rng.standard_normal(n) * np.exp(-t * 60) * 0.5
         return 0.9 * (body + hit)
+    if kind == "paper":
+        n = int(0.3 * sr)
+        t = np.arange(n) / sr
+        noise = rng.standard_normal(n)
+        crackle = noise * (rng.random(n) > 0.7)
+        return 0.22 * (noise - np.convolve(noise, np.ones(6) / 6, "same") + 0.6 * crackle) * np.exp(-t * 9)
     if kind == "alert":
         n = int(0.35 * sr)
         t = np.arange(n) / sr
@@ -1058,30 +1724,122 @@ def write_wav(path, x):
         w.writeframes((x * 32767).astype(np.int16).tobytes())
 
 
+# ------------------------------------------------------------------ chuyển cảnh (2 cảnh chồng lên nhau)
+TR = {"whip": 0.5, "whip_up": 0.5, "zoom": 0.6, "flash": 0.45, "fade": 0.5, "none": 0.0}
+
+
+def smooth(x):
+    x = clamp(x)
+    return x * x * (3 - 2 * x)
+
+
+def tr_whip(A, B, k, vertical=False):
+    e = e_io(k)
+    if vertical:
+        s = int(round(e * H))
+        out = np.empty_like(A)
+        out[:H - s] = A[s:]
+        out[H - s:] = B[:s]
+        b = int(2 + 220 * math.sin(math.pi * k) ** 2)
+        return cv2.blur(out, (1, b)) if b > 2 else out
+    s = int(round(e * W))
+    out = np.empty_like(A)
+    out[:, :W - s] = A[:, s:]
+    out[:, W - s:] = B[:, :s]
+    b = int(2 + 200 * math.sin(math.pi * k) ** 2)
+    return cv2.blur(out, (b, 1)) if b > 2 else out
+
+
+def _scale(f, s):
+    M = cv2.getRotationMatrix2D((W / 2, H / 2), 0, s)
+    return cv2.warpAffine(f, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+
+def tr_zoom(A, B, k):
+    e = e_io(k)
+    a = smooth((k - 0.35) / 0.3)
+    out = cv2.addWeighted(_scale(A, 1 + 0.7 * e), 1 - a, _scale(B, 0.72 + 0.28 * e), a, 0)
+    s = math.sin(math.pi * k) ** 2
+    if s > 0.05:
+        sm = cv2.resize(out, (W // 4, H // 4), interpolation=cv2.INTER_AREA)
+        sm = cv2.resize(cv2.GaussianBlur(sm, (0, 0), 3.5), (W, H))
+        out = cv2.addWeighted(out, 1 - 0.85 * s, sm, 0.85 * s, 0)
+    return out
+
+
+def tr_flash(A, B, k):
+    out = cv2.addWeighted(A, 1 - smooth((k - 0.4) / 0.2), B, smooth((k - 0.4) / 0.2), 0)
+    w = math.sin(math.pi * k) ** 3
+    return cv2.addWeighted(out, 1 - w, np.full_like(out, 255), w, 0)
+
+
+def tr_fade(A, B, k):
+    e = e_io(k)
+    return cv2.addWeighted(A, 1 - e, B, e, 0)
+
+
+def transition(kind, A, B, k):
+    if kind == "whip":
+        return tr_whip(A, B, k)
+    if kind == "whip_up":
+        return tr_whip(A, B, k, vertical=True)
+    if kind == "zoom":
+        return tr_zoom(A, B, k)
+    if kind == "flash":
+        return tr_flash(A, B, k)
+    return tr_fade(A, B, k)
+
+
 # ------------------------------------------------------------------ dựng
-def encode_beat(args):
-    story, i, info, images, work = args
-    spec = story["beats"][i]
-    beat = Beat(i, spec, info["words"], info["speech"], images, work)
-    nframes = int(round(beat.dur * FPS))
-    enter = spec.get("enter", "whip") if i > 0 else spec.get("enter", "none")
-    nxt = story["beats"][i + 1].get("enter", "whip") if i + 1 < len(story["beats"]) else "end"
-    exit_ = nxt if nxt in ("whip", "zoom", "flash") else "none"
-    tmp, out = work / f"beat{i:02d}.tmp.mp4", work / f"beat{i:02d}.mp4"
+def make_beats(story, infos, images, ai_keys, work):
+    beats, t = [], 0.0
+    specs = story["beats"]
+    for i, sp in enumerate(specs):
+        nxt = specs[i + 1].get("enter", "whip") if i + 1 < len(specs) else "none"
+        b = Beat(i, sp, infos[i]["words"], infos[i]["speech"], images, work, ai_keys, TR.get(nxt, 0.5))
+        b.start = t
+        t += b.dur
+        beats.append(b)
+    return beats, t
+
+
+def compose(beats, T, total):
+    i = 0
+    while i + 1 < len(beats) and beats[i + 1].start <= T:
+        i += 1
+    b = beats[i]
+    if i + 1 < len(beats):
+        nb = beats[i + 1]
+        tr = TR.get(nb.enter, 0.5)
+        if tr and T >= nb.start - tr / 2:
+            k = (T - (nb.start - tr / 2)) / tr
+            return transition(nb.enter, b.frame(T - b.start), nb.frame(max(0.0, T - nb.start)), k)
+    if i > 0:
+        tr = TR.get(b.enter, 0.5)
+        if tr and T < b.start + tr / 2:
+            pb = beats[i - 1]
+            k = (T - (b.start - tr / 2)) / tr
+            return transition(b.enter, pb.frame(T - pb.start), b.frame(max(0.0, T - b.start)), k)
+    f = b.frame(T - b.start)
+    if total - T < 0.5:
+        f = cv2.convertScaleAbs(f, alpha=max(0.0, (total - T) / 0.5))
+    return f
+
+
+def render_chunk(args):
+    story, infos, images, ai_keys, work, f0, f1, part = args
+    beats, total = make_beats(story, infos, images, ai_keys, work)
+    tmp, out = work / f"part{part:02d}.tmp.mp4", work / f"part{part:02d}.mp4"
     p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
                           "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
                           "-pix_fmt", "yuv420p", "-r", str(FPS), str(tmp)], stdin=subprocess.PIPE)
-    for fi in range(nframes):
-        f = beat.frame(fi / FPS)
-        if exit_ == "none" and i + 1 == len(story["beats"]) and nframes - fi < 12:
-            f = cv2.convertScaleAbs(f, alpha=(nframes - fi) / 12)
-        f = apply_transitions(f, fi, nframes, enter, exit_)
-        p.stdin.write(f.tobytes())
+    for fi in range(f0, f1):
+        p.stdin.write(compose(beats, fi / FPS, total).tobytes())
     p.stdin.close()
     if p.wait() != 0:
-        raise RuntimeError(f"ffmpeg lỗi ở beat {i + 1}")
+        raise RuntimeError(f"ffmpeg lỗi ở phần {part}")
     tmp.rename(out)
-    return i, nframes / FPS, beat.sfx(), enter
+    return part
 
 
 def prepare(story, work, images, use_tts=True):
@@ -1094,18 +1852,16 @@ def prepare(story, work, images, use_tts=True):
             mp3 = work / f"v{i:02d}.mp3"
             words = tts_words(b["narration"], mp3, voice, rate)
             pcm = mp3_to_pcm(mp3)
-            if not any(w[2] for w in words):   # không có mốc chữ -> chia đều theo ký tự
-                words = []
-            if not words:
+            words = [w for w in words if w[2]]
+            if len(words) < 2:
                 toks = b["narration"].split()
                 tot = sum(len(x) + 1 for x in toks)
-                acc, dur = 0, len(pcm) / SR
+                acc, dur, words = 0, len(pcm) / SR, []
                 for tk in toks:
                     words.append((dur * acc / tot, dur * len(tk) / tot, tk))
                     acc += len(tk) + 1
         else:
             pcm, words = fake_speech(b["narration"])
-        # bỏ khoảng lặng cuối
         nz = np.nonzero(np.abs(pcm) > 0.01)[0]
         speech = (nz[-1] + 1) / SR if len(nz) else len(pcm) / SR
         infos.append({"pcm": pcm[:int(speech * SR) + 1], "words": words, "speech": speech})
@@ -1113,54 +1869,51 @@ def prepare(story, work, images, use_tts=True):
     return infos
 
 
-def build(story, work, images, out_path, use_tts=True, workers=2):
+def build(story, work, images, out_path, use_tts=True, workers=2, ai_keys=()):
     ensure_fonts()
+    load_map() if any((b.get("kind") == "map" or (b.get("bg") or {}).get("type") == "map") for b in story["beats"]) else None
     work = Path(work)
     infos = prepare(story, work, images, use_tts)
-    jobs = [(story, i, {"words": infos[i]["words"], "speech": infos[i]["speech"]}, images, work)
-            for i in range(len(story["beats"]))]
+    lite = [{"words": x["words"], "speech": x["speech"]} for x in infos]
+    beats, total = make_beats(story, lite, images, ai_keys, work)
+    nfr = int(round(total * FPS))
+    cuts = [int(nfr * k / workers) for k in range(workers + 1)]
+    jobs = [(story, lite, images, list(ai_keys), work, cuts[k], cuts[k + 1], k) for k in range(workers)]
     if workers > 1:
         from multiprocessing import Pool
         with Pool(workers) as pool:
-            res = pool.map(encode_beat, jobs)
+            pool.map(render_chunk, jobs)
     else:
-        res = [encode_beat(j) for j in jobs]
-    res.sort()
-    # ghép hình
-    (work / "beats.txt").write_text("".join(f"file 'beat{i:02d}.mp4'\n" for i, *_ in res))
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", "beats.txt",
+        for j in jobs:
+            render_chunk(j)
+    (work / "parts.txt").write_text("".join(f"file 'part{k:02d}.mp4'\n" for k in range(workers)))
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", "parts.txt",
                     "-c", "copy", "video_only.mp4"], cwd=work, check=True)
     # âm thanh
-    total = sum(d for _, d, _, _ in res)
     n = int(total * SR) + SR
     voice = np.zeros(n, np.float32)
     fx = np.zeros(n, np.float32)
-    t = 0.0
     cache = {}
-    for (i, d, sfx, enter), info in zip(res, infos):
-        st = int((t + LEAD) * SR)
+
+    def put(buf, kind, t, gain=1.0):
+        w = cache.setdefault(kind, synth(kind)) * gain
+        s0 = max(0, int(t * SR))
+        if s0 < n:
+            buf[s0:s0 + len(w)] += w[:n - s0]
+
+    for b, info in zip(beats, infos):
+        st = int((b.start + LEAD) * SR)
         v = info["pcm"]
-        voice[st:st + len(v)] += v[:n - st]
-        if i > 0 and enter in ("whip", "zoom"):
-            w = cache.setdefault("whoosh", synth("whoosh"))
-            s0 = max(0, int((t - 0.22) * SR))
-            fx[s0:s0 + len(w)] += w[:n - s0]
-        if enter == "flash":
-            w = cache.setdefault("stamp", synth("stamp")) * 0.5
-            s0 = int(t * SR)
-            fx[s0:s0 + len(w)] += w[:n - s0]
-        for tt, kind in sfx:
-            if not kind or tt >= d:
-                continue
-            w = cache.setdefault(kind, synth(kind))
-            s0 = int((t + tt) * SR)
-            fx[s0:s0 + len(w)] += w[:n - s0]
-        t += d
-    vpk = np.max(np.abs(voice)) or 1
-    voice = voice / vpk * 0.89
+        voice[st:st + len(v)] += v[:max(0, n - st)]
+        if b.i > 0 and b.enter in ("whip", "whip_up", "zoom", "fade"):
+            put(fx, "whoosh", b.start - 0.28, 0.9 if b.enter != "fade" else 0.4)
+        if b.enter == "flash":
+            put(fx, "stamp", b.start - 0.05, 0.5)
+        for tt, kind in b.sfx():
+            if kind and tt < b.dur:
+                put(fx, kind, b.start + tt)
+    voice = voice / (np.max(np.abs(voice)) or 1) * 0.89
     music = music_bed(total + 1)[:n]
-    mix = voice + 0.55 * fx + 0.6 * music
-    # nén nhẹ: giảm nhạc khi có giọng (ducking)
     env = np.convolve(np.abs(voice), np.ones(4410) / 4410, "same")
     mix = voice + 0.55 * fx + music * (0.75 - 0.4 * np.clip(env * 12, 0, 1))
     mix = np.tanh(mix * 1.1) * 0.95
@@ -1171,28 +1924,48 @@ def build(story, work, images, out_path, use_tts=True, workers=2):
     return out_path
 
 
-def collect_images(story, work, gen=None):
-    """Tạo ảnh AI cho các khoá trong story['images'] (song song)."""
+def collect_images(story, work, gen=None, pexels=None):
+    """story['images'][key] = 'prompt AI' | {'pexels': 'từ khoá', 'ai': 'prompt'} | {'url': 'https://...'}
+    Trả về (paths, ai_keys) — ai_keys: ảnh do AI tạo (gắn nhãn 'Ảnh minh họa')."""
     items = story.get("images", {})
-    paths = {}
-    if gen:
-        from concurrent.futures import ThreadPoolExecutor
-
-        def job(kv):
-            k, prompt = kv
-            p = Path(work) / f"img_{k}.jpg"
-            return k, (p if gen(prompt, p) else None)
-        with ThreadPoolExecutor(max_workers=3) as ex:
-            for k, p in ex.map(job, items.items()):
-                if p:
-                    paths[k] = p
-    else:
+    paths, ai_keys = {}, set()
+    if gen is None and pexels is None:
         for i, k in enumerate(items):
             p = Path(work) / f"img_{k}.png"
             placeholder_image(p, k, i)
             paths[k] = p
-    print("Ảnh:", {k: bool(v) for k, v in paths.items()})
-    return paths
+            ai_keys.add(k)
+        return paths, ai_keys
+    from concurrent.futures import ThreadPoolExecutor
+
+    def job(kv):
+        k, spec = kv
+        p = Path(work) / f"img_{k}.jpg"
+        if isinstance(spec, str):
+            spec = {"ai": spec}
+        if spec.get("url"):
+            try:
+                import requests
+                r = requests.get(spec["url"], timeout=60)
+                if r.ok and len(r.content) > 2000:
+                    p.write_bytes(r.content)
+                    Image.open(p).verify()
+                    return k, p, "url"
+            except Exception as e:
+                print("Ảnh URL lỗi:", k, e)
+        if spec.get("pexels") and pexels and pexels(spec["pexels"], p):
+            return k, p, "pexels"
+        if spec.get("ai") and gen and gen(spec["ai"], p):
+            return k, p, "ai"
+        return k, None, None
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        for k, p, src in ex.map(job, items.items()):
+            if p:
+                paths[k] = p
+                if src == "ai":
+                    ai_keys.add(k)
+    print("Ảnh:", {k: ("ai" if k in ai_keys else "thật") for k in paths}, "thiếu:", [k for k in items if k not in paths])
+    return paths, ai_keys
 
 
 # ------------------------------------------------------------------ chạy thử local
@@ -1202,24 +1975,17 @@ if __name__ == "__main__":
     work = Path(os.getenv("WORK", "/tmp/motion_work"))
     work.mkdir(parents=True, exist_ok=True)
     ensure_fonts()
-    images = collect_images(story, work)
+    images, ai_keys = collect_images(story, work)
     if "--stills" in sys.argv:
         times = [float(x) for x in sys.argv[sys.argv.index("--stills") + 1].split(",")]
         infos = prepare(story, work, images, use_tts=False)
-        beats, t0 = [], 0.0
-        for i, b in enumerate(story["beats"]):
-            bt = Beat(i, b, infos[i]["words"], infos[i]["speech"], images, work)
-            beats.append((t0, bt))
-            t0 += bt.dur
-        print(f"Tổng: {t0:.1f}s")
+        beats, total = make_beats(story, infos, images, ai_keys, work)
+        print(f"Tổng: {total:.1f}s; mốc beat:", " ".join(f"{b.start:.1f}" for b in beats))
         for T in times:
-            for st, bt in beats:
-                if st <= T < st + bt.dur:
-                    f = bt.frame(T - st)
-                    out = work / f"still_{T:05.1f}.jpg"
-                    cv2.imwrite(str(out), cv2.cvtColor(f, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 90])
-                    print("->", out)
+            f = compose(beats, T, total)
+            out = work / f"still_{T:05.1f}.jpg"
+            cv2.imwrite(str(out), cv2.cvtColor(f, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 90])
     elif "--render" in sys.argv:
         out = Path(sys.argv[sys.argv.index("--render") + 1]).resolve()
-        build(story, work, images, out, use_tts=False)
+        build(story, work, images, out, use_tts=False, ai_keys=ai_keys)
         print("Xong:", out)
