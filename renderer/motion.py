@@ -1442,7 +1442,7 @@ def _expand(spec):
     elif kind == "compare":
         s["bg"] = _bg(spec)
         L, R = spec["left"], spec["right"]
-        lc, rc = _cue(L, 0, 2, 0.05, 0.5), _cue(R, 1, 2, 0.05, 0.5)
+        lc, rc = {"at": 0.1}, _cue(R, 1, 2, 0.05, 0.5)   # ô trái hiện ngay khi vào cảnh, tránh khung trống
         E.append({"type": "box", "caption": L.get("caption", ""), "label": L["label"], "x": 290, "y": 560, "w": 400,
                   "size": 110, "color": L.get("color", "lime"), **lc})
         E.append({"type": "title", "text": "VS", "y": 575, "size": 56, "color": "gray", "anim": "pop", **lc, "dt": 0.4})
