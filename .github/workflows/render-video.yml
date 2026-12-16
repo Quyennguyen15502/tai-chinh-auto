@@ -55,5 +55,14 @@ jobs:
       - name: Cài thư viện Python
         run: pip install -r renderer/requirements.txt
 
+      - name: Bộ nhớ đệm font, bản đồ, ảnh vệ tinh
+        uses: actions/cache@v4
+        with:
+          path: |
+            renderer/assets/fonts
+            renderer/assets/ne_50m_countries.geojson
+            renderer/assets/bluemarble.jpg
+          key: motion-assets-v1
+
       - name: Render & upload
         run: python renderer/render.py
