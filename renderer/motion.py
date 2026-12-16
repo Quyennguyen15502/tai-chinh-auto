@@ -112,13 +112,15 @@ def _ensure_montserrat():
 
 
 _fonts = {}
+FSCALE = {"Anton.ttf": 0.82, "Crimson-SBI.ttf": 1.06, "Source-Black.ttf": 1.07, "Source-SB.ttf": 1.07}
 
 
 def font(kind, size):
     key = (kind, int(size))
     if key not in _fonts:
         f = FONT_FILES.get(kind, FONT_FILES["xbi"])
-        _fonts[key] = ImageFont.truetype(f if f.startswith("/") else str(FONT_DIR / f), int(size))
+        k = FSCALE.get(os.path.basename(f), 1.0)          # cân cỡ chữ các font khác Montserrat
+        _fonts[key] = ImageFont.truetype(f if f.startswith("/") else str(FONT_DIR / f), max(1, int(size * k)))
     return _fonts[key]
 
 
@@ -310,6 +312,10 @@ def box_sprite(label, caption="", color="lime", w=None, size=64, fill=None, labe
     fill = fill or THEME.get("box", (28, 28, 28, 235))
     rad = THEME.get("radius", 18)
     lab = text_sprite(label, size=size, kind="black", color=label_color or color, shadow=False, max_w=w - 60 if w else 820)
+    s0 = size
+    while w and len(lab.lines) > 2 and size > s0 * 0.62:     # ô hẹp: thu nhỏ nhãn cho vừa tối đa 2 dòng
+        size = int(size * 0.9)
+        lab = text_sprite(label, size=size, kind="black", color=label_color or color, shadow=False, max_w=w - 60)
     cap = text_sprite(caption, size=int(size * 0.42), kind="semi_i", color="white", shadow=False,
                       max_w=w - 50 if w else 820) if caption else None
     lw = lab.a.shape[1] + 20
