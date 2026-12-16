@@ -166,8 +166,21 @@ def pixabay_image(keyword, out):
                 "key": PIXABAY_KEY, "q": keyword[:100], "image_type": "photo", "orientation": orient,
                 "safesearch": "true", "per_page": 12, "order": "popular"})
             hits = [h for h in r.json().get("hits", []) if h.get("largeImageURL")]
-            if hits:
-                h = random.choice(hits[:5])
+            # chỉ nhận ảnh có nhãn khớp đủ từ khoá, bỏ ảnh có thương hiệu -> tránh ảnh lạc đề
+            words = [w for w in re.findall(r"[a-z]+", keyword.lower()) if len(w) > 2]
+            need = min(2, len(words))
+            brands = ("nike", "adidas", "apple", "iphone", "coca", "pepsi", "samsung", "logo", "brand", "mcdonald")
+            good = []
+            for h in hits:
+                tags = h.get("tags", "").lower()
+                if any(b in tags for b in brands):
+                    continue
+                score = sum(1 for w in words if w[:5] in tags)
+                if score >= need:
+                    good.append((score, h))
+            good.sort(key=lambda x: -x[0])
+            if good:
+                h = random.choice([g[1] for g in good[:3]])
                 out.write_bytes(requests.get(h["largeImageURL"], timeout=60).content)
                 Image.open(out).verify()
                 USED_STOCK.add("Pixabay")
