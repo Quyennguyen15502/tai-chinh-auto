@@ -306,7 +306,9 @@ def rounded(w, h, r, fill=None, outline=None, width=0, ss=2):
     return img.resize((w, h), Image.LANCZOS)
 
 
-def box_sprite(label, caption="", color="lime", w=None, size=64, fill=(28, 28, 28, 235), label_color=None):
+def box_sprite(label, caption="", color="lime", w=None, size=64, fill=None, label_color=None):
+    fill = fill or THEME.get("box", (28, 28, 28, 235))
+    rad = THEME.get("radius", 18)
     lab = text_sprite(label, size=size, kind="black", color=label_color or color, shadow=False, max_w=w - 60 if w else 820)
     cap = text_sprite(caption, size=int(size * 0.42), kind="semi_i", color="white", shadow=False,
                       max_w=w - 50 if w else 820) if caption else None
@@ -315,9 +317,9 @@ def box_sprite(label, caption="", color="lime", w=None, size=64, fill=(28, 28, 2
     bw = w or int(max(lw, cw) + 50)
     bh = int(lab.a.shape[0] + (cap.a.shape[0] - size * 0.25 if cap else 0) + 30)
     img = Image.new("RGBA", (bw + 24, bh + 24), (0, 0, 0, 0))
-    sh = rounded(bw, bh, 18, fill=(0, 0, 0, 160)).filter(ImageFilter.GaussianBlur(9))
+    sh = rounded(bw, bh, rad, fill=(0, 0, 0, 160)).filter(ImageFilter.GaussianBlur(9))
     img.alpha_composite(sh, (12, 18))
-    img.alpha_composite(rounded(bw, bh, 18, fill=fill, outline=col(color) + (255,), width=5), (12, 12))
+    img.alpha_composite(rounded(bw, bh, rad, fill=fill, outline=col(color) + (255,), width=5), (12, 12))
     y = 12 + 12
     if cap:
         img.alpha_composite(Image.fromarray(cap.a), (12 + (bw - cap.a.shape[1]) // 2, y))
@@ -451,6 +453,8 @@ class Background:
                 self.img = cv2.convertScaleAbs(im, alpha=self.dim)
             else:
                 self.kind = "grid"
+        if self.kind == "grid" and THEME.get("pattern", "grid") != "grid":
+            self.kind, self.img = "image", pattern_image()
 
     def render(self, t, dur, cam):
         cx, cy, z = cam
@@ -487,7 +491,7 @@ class El:
         out = spec.get("out")
         if out in ("end", True):
             # chữ đánh máy: xoá lùi xong ngay trước chuyển cảnh; phần tử khác giữ nguyên để bị "lia" đi cùng cảnh
-            typed = spec.get("type") == "title" and spec.get("anim", "type") == "type"
+            typed = spec.get("type") == "title" and theme_anim(spec.get("anim", "type")) == "type"
             self.t1 = beat.dur - beat.tr_out / 2 - 0.06 if typed else None
         else:
             self.t1 = beat.when(out) if out is not None else None
@@ -522,7 +526,7 @@ class Title(El):
         self.spr = text_sprite(spec["text"], size=spec.get("size", 92), kind=spec.get("font", "black"),
                                color=spec.get("color", "white"), max_w=spec.get("max_w", 940),
                                align=spec.get("align", "center"), upper=spec.get("upper", False))
-        self.anim = spec.get("anim", "type")
+        self.anim = theme_anim(spec.get("anim", "type"))
         self.cps = float(spec.get("cps", 38))  # ký tự / giây khi đánh máy
 
     def sfx(self):
@@ -540,6 +544,29 @@ class Title(El):
             if pout > 0:
                 p = min(p, 1 - pout)
             blit(f, self.spr.revealed(p), sx, sy, z * self.scale, 1.0, anchor)
+        elif self.anim == "wipe":
+            k = e_out(pin / 0.5)
+            a = self.spr.a
+            sc = z * self.scale
+            if k < 1:
+                a = a.copy()
+                a[:, int(a.shape[1] * k):, 3] = 0
+            blit(f, a, sx, sy, sc, 1 - pout, anchor)
+            if k < 0.98:
+                h, w = self.spr.a.shape[:2]
+                left = sx - w * sc * anchor[0]
+                bx = int(left + w * sc * k)
+                cv2.rectangle(f, (bx - 4, int(sy - h * sc * 0.36)), (bx + 6, int(sy + h * sc * 0.36)), C["lime"], -1)
+        elif self.anim == "mask":
+            k = e_out(pin / 0.55)
+            a = self.spr.a
+            if k < 1:
+                h = a.shape[0]
+                off = int(h * (1 - k) * 0.85)
+                b = np.zeros_like(a)
+                b[off:] = a[:h - off]
+                a = b
+            blit(f, a, sx, sy, z * self.scale, clamp(pin / 0.2) * (1 - pout), anchor)
         elif self.anim == "rise":
             k = e_out(pin / 0.45)
             blit(f, self.spr.a, sx, sy + 60 * (1 - k), z * self.scale, k * (1 - pout), anchor, spr=self.spr)
@@ -1970,7 +1997,486 @@ def transition(kind, A, B, k):
         return tr_zoom(A, B, k)
     if kind == "flash":
         return tr_flash(A, B, k)
+    fn = {"push": tr_push, "wipe": tr_wipe, "burn": tr_burn, "iris": tr_iris, "glitch": tr_glitch,
+          "slices": tr_slices, "spin": tr_spin}.get(kind)
+    if kind == "push_up":
+        return tr_push(A, B, k, vertical=True)
+    if fn:
+        return fn(A, B, k)
     return tr_fade(A, B, k)
+
+
+
+# ================================================================== 5 MẪU EDIT
+TFONT = HERE / "assets" / "tfonts"
+THEMES = {
+    1: dict(name="Tình Báo", accent=(196, 255, 58), bg=(22, 22, 22), grid=(40, 40, 40), pattern="grid",
+            fonts=None, tr={}, anim={}, radius=18, box=(28, 28, 28, 235), overlay=None, captions=None,
+            grade=None, bpm=100),
+    2: dict(name="Bản Tin", accent=(255, 204, 0), bg=(9, 18, 38), grid=(24, 40, 74), pattern="diag",
+            fonts={"black": "Anton.ttf", "xbi": "Anton.ttf", "semi_i": "RobotoC-SBI.ttf", "xb": "RobotoC-XB.ttf",
+                   "semi": "RobotoC-SB.ttf"},
+            tr={"whip": "push", "whip_up": "push_up", "zoom": "wipe", "fade": "wipe"}, anim={"type": "wipe"},
+            radius=4, box=(12, 24, 50, 235), overlay="bantin", captions="box", grade="cool", bpm=104,
+            red=(235, 38, 48)),
+    3: dict(name="Hồ Sơ", accent=(255, 178, 62), bg=(27, 21, 16), grid=(52, 41, 30), pattern="paper",
+            fonts={"black": "Bitter-Black.ttf", "xbi": "Bitter-XBI.ttf", "semi_i": "Crimson-SBI.ttf",
+                   "xb": "Bitter-XB.ttf", "semi": "Bitter-SB.ttf"},
+            tr={"whip": "burn", "whip_up": "iris", "flash": "burn"}, anim={}, radius=6, box=(38, 29, 21, 235),
+            overlay="hoso", captions=None, grade="warm", bpm=84),
+    4: dict(name="Dữ Liệu", accent=(0, 229, 255), bg=(5, 9, 17), grid=(24, 48, 70), pattern="dots",
+            fonts={"black": "Fira-Black.ttf", "xbi": "Fira-XB.ttf", "semi_i": "Fira-MI.ttf", "xb": "Fira-XB.ttf",
+                   "semi": "Fira-SB.ttf"},
+            tr={"whip": "glitch", "whip_up": "slices", "zoom": "glitch", "flash": "glitch", "fade": "slices"},
+            anim={}, radius=2, box=(8, 16, 28, 235), overlay="dulieu", captions="line", grade="teal", bpm=112),
+    5: dict(name="Tạp Chí", accent=(255, 122, 48), bg=(14, 12, 16), grid=(34, 30, 38), pattern="glow",
+            fonts={"black": "Gelasio-BI.ttf", "xbi": "Gelasio-BI.ttf", "semi_i": "Gelasio-MI.ttf",
+                   "xb": "Source-Black.ttf", "semi": "Source-SB.ttf"},
+            tr={"whip": "spin", "whip_up": "iris", "zoom": "push_up"}, anim={"type": "mask"},
+            radius=28, box=(26, 22, 30, 235), overlay="tapchi", captions=None, grade="contrast", bpm=92),
+}
+THEME = dict(THEMES[1], id=1)
+_BASE_C = dict(C)
+_PAT = {}
+
+
+def apply_theme(n):
+    """Đặt mẫu edit 1..5 (màu, font, nền, chuyển cảnh, lớp phủ, nhạc)."""
+    global THEME
+    try:
+        n = int(n or 1)
+    except (TypeError, ValueError):
+        n = 1
+    n = n if n in THEMES else 1
+    if THEME.get("id") == n and THEME.get("_on"):
+        return THEME
+    th = dict(THEMES[n], id=n, _on=True)
+    C.update(_BASE_C)
+    C["lime"], C["bg"], C["grid"], C["dark"] = th["accent"], th["bg"], th["grid"], th["box"][:3]
+    if th.get("red"):
+        C["red"] = th["red"]
+    for k, f in (th["fonts"] or {}).items():
+        if (TFONT / f).exists():
+            FONT_FILES[k] = str(TFONT / f)
+    _fonts.clear()
+    _PAT.clear()
+    THEME = th
+    print(f"Mẫu edit {n}: {th['name']}")
+    return th
+
+
+def theme_anim(a):
+    return THEME.get("anim", {}).get(a, a)
+
+
+def theme_story(story):
+    """Bản sao kịch bản với chuyển cảnh đổi theo mẫu."""
+    import copy
+    s = copy.deepcopy(story)
+    trm = THEME.get("tr", {})
+    for i, b in enumerate(s["beats"]):
+        if i > 0:
+            b["enter"] = trm.get(b.get("enter", "whip"), b.get("enter", "whip"))
+    return s
+
+
+def pattern_image():
+    if "pat" in _PAT:
+        return _PAT["pat"]
+    bw, bh = int(W * 1.25), int(H * 1.25)
+    kind, gr = THEME["pattern"], C["grid"]
+    rng = np.random.default_rng(7)
+    f = np.empty((bh, bw, 3), np.uint8)
+    f[:] = C["bg"]
+    if kind == "diag":
+        g = np.linspace(1.5, 0.75, bh, dtype=np.float32)[:, None, None]
+        f = np.clip(f.astype(np.float32) * g, 0, 255).astype(np.uint8)
+        for x in range(-bh, bw, 44):
+            cv2.line(f, (x, 0), (x + bh, bh), gr, 2, cv2.LINE_AA)
+    elif kind == "dots":
+        for y in range(0, bh, 40):
+            for x in range(0, bw, 40):
+                cv2.circle(f, (x, y), 2, gr, -1, cv2.LINE_AA)
+        hi = tuple(min(255, int(c * 2.2)) for c in gr)
+        for y in range(0, bh, 200):
+            for x in range(0, bw, 200):
+                cv2.line(f, (x - 10, y), (x + 10, y), hi, 2)
+                cv2.line(f, (x, y - 10), (x, y + 10), hi, 2)
+    elif kind == "paper":
+        n = cv2.resize(rng.normal(0, 1, (bh // 6, bw // 6)).astype(np.float32), (bw, bh), interpolation=cv2.INTER_CUBIC)
+        tex = n * 9 + rng.normal(0, 4, (bh, bw)).astype(np.float32)
+        f = np.clip(f.astype(np.float32) + tex[..., None], 0, 255).astype(np.uint8)
+        for y in range(0, bh, 72):
+            cv2.line(f, (0, y), (bw, y), gr, 1, cv2.LINE_AA)
+    elif kind == "glow":
+        sw, sh = bw // 8, bh // 8
+        sm = np.empty((sh, sw, 3), np.uint8)
+        sm[:] = C["bg"]
+        acc = tuple(int(a * 0.42 + b * 0.58) for a, b in zip(C["lime"], C["bg"]))
+        cv2.circle(sm, (int(sw * .15), int(sh * .2)), int(sw * .38), acc, -1)
+        cv2.circle(sm, (int(sw * .9), int(sh * .8)), int(sw * .42), (64, 38, 112), -1)
+        sm = cv2.GaussianBlur(sm, (0, 0), sw * .16)
+        f = cv2.resize(sm, (bw, bh), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+        f = np.clip(f + rng.normal(0, 2.5, (bh, bw, 1)), 0, 255).astype(np.uint8)
+    _PAT["pat"] = f
+    return f
+
+
+# ---------------------------------------------------------------- chuyển cảnh thêm
+TR.update({"push": 0.5, "push_up": 0.5, "wipe": 0.6, "burn": 0.75, "iris": 0.6, "glitch": 0.4, "slices": 0.55,
+           "spin": 0.6})
+
+
+def _blurmix(out, s):
+    if s <= 0.05:
+        return out
+    sm = cv2.resize(out, (W // 4, H // 4), interpolation=cv2.INTER_AREA)
+    sm = cv2.resize(cv2.GaussianBlur(sm, (0, 0), 3.5), (W, H))
+    return cv2.addWeighted(out, 1 - 0.85 * s, sm, 0.85 * s, 0)
+
+
+def tr_push(A, B, k, vertical=False):
+    e = e_io(k)
+    out = np.empty_like(A)
+    if vertical:
+        s = int(round(e * H))
+        out[:H - s], out[H - s:] = A[s:], B[:s]
+        if 0 < s < H:
+            cv2.rectangle(out, (0, H - s - 10), (W, H - s + 4), C["red"], -1)
+            cv2.rectangle(out, (0, H - s + 4), (W, H - s + 10), C["lime"], -1)
+    else:
+        s = int(round(e * W))
+        out[:, :W - s], out[:, W - s:] = A[:, s:], B[:, :s]
+        if 0 < s < W:
+            cv2.rectangle(out, (W - s - 12, 0), (W - s + 4, H), C["red"], -1)
+            cv2.rectangle(out, (W - s + 4, 0), (W - s + 11, H), C["lime"], -1)
+    return out
+
+
+def _ucoord():
+    if "U" not in _PAT:
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        _PAT["U"] = xx + (H - yy) * (320 / H)
+    return _PAT["U"]
+
+
+def tr_wipe(A, B, k):
+    U = _ucoord()
+    lead = (W + 320 + 520) * e_io(k)
+    trail = lead - 520
+    out = A.copy()
+    out[U < lead] = C["red"]
+    out[U < lead - 150] = C["lime"]
+    m = U < trail
+    out[m] = B[m]
+    return out
+
+
+def _leak():
+    if "leak" not in _PAT:
+        sw, sh = W // 8, H // 8
+        sm = np.zeros((sh, sw, 3), np.uint8)
+        cv2.circle(sm, (int(sw * .3), int(sh * .4)), int(sw * .45), (255, 150, 40), -1)
+        cv2.circle(sm, (int(sw * .75), int(sh * .6)), int(sw * .35), (255, 220, 120), -1)
+        sm = cv2.GaussianBlur(sm, (0, 0), sw * .18)
+        _PAT["leak"] = cv2.resize(sm, (W + 600, H), interpolation=cv2.INTER_CUBIC)
+    return _PAT["leak"]
+
+
+def tr_burn(A, B, k):
+    a = smooth((k - 0.3) / 0.4)
+    out = cv2.addWeighted(A, 1 - a, B, a, 0)
+    w = math.sin(math.pi * k) ** 2
+    x0 = int(600 * k)
+    L = _leak()[:, x0:x0 + W]
+    return cv2.addWeighted(out, 1.0, L, 0.9 * w, 0)
+
+
+def tr_iris(A, B, k):
+    r = int(e_io(k) * math.hypot(W, H) / 2 * 1.02)
+    out = _scale(A, 1 + 0.12 * k)
+    if r > 1:
+        mask = np.zeros((H, W), np.uint8)
+        cv2.circle(mask, (W // 2, H // 2), r, 255, -1)
+        cv2.copyTo(B, mask, out)
+        cv2.circle(out, (W // 2, H // 2), r, C["lime"], 7, cv2.LINE_AA)
+    return out
+
+
+def tr_glitch(A, B, k):
+    src = A if k < 0.5 else B
+    w = math.sin(math.pi * k)
+    rng = np.random.default_rng(int(k * 997))
+    out = src.copy()
+    d = int(34 * w)
+    if d:
+        out[:, :, 0] = np.roll(src[:, :, 0], d, axis=1)
+        out[:, :, 2] = np.roll(src[:, :, 2], -d, axis=1)
+    if 0.25 < k < 0.75:
+        other = B if k < 0.5 else A
+        for _ in range(3):
+            y, h = int(rng.integers(0, H - 150)), int(rng.integers(20, 150))
+            out[y:y + h] = other[y:y + h]
+    for _ in range(int(12 * w) + 1):
+        y, h = int(rng.integers(0, H - 130)), int(rng.integers(8, 130))
+        out[y:y + h] = np.roll(out[y:y + h], int(rng.integers(-180, 180) * w), axis=1)
+    if w > 0.6:
+        out[::4] = (out[::4] * 0.6).astype(np.uint8)
+    return out
+
+
+def tr_slices(A, B, k, n=8):
+    out = np.empty_like(A)
+    hh = H // n
+    for i in range(n):
+        s = int(e_io(clamp(k * 1.6 - i * 0.6 / n)) * W)
+        y0, y1 = i * hh, (H if i == n - 1 else (i + 1) * hh)
+        if i % 2 == 0:
+            out[y0:y1, :W - s], out[y0:y1, W - s:] = A[y0:y1, s:], B[y0:y1, :s]
+        else:
+            out[y0:y1, s:], out[y0:y1, :s] = A[y0:y1, :W - s], B[y0:y1, W - s:]
+    return out
+
+
+def tr_spin(A, B, k):
+    e = e_io(k)
+    a = smooth((k - 0.4) / 0.2)
+    MA = cv2.getRotationMatrix2D((W / 2, H / 2), -16 * e, 1 + 0.55 * e)
+    MB = cv2.getRotationMatrix2D((W / 2, H / 2), 16 * (1 - e), 0.72 + 0.28 * e)
+    fa = cv2.warpAffine(A, MA, (W, H), borderMode=cv2.BORDER_REFLECT)
+    fb = cv2.warpAffine(B, MB, (W, H), borderMode=cv2.BORDER_REFLECT)
+    return _blurmix(cv2.addWeighted(fa, 1 - a, fb, a, 0), math.sin(math.pi * k) ** 2)
+
+
+# ---------------------------------------------------------------- lớp phủ, phụ đề, chỉnh màu
+def _lut():
+    if "lut" not in _PAT:
+        x = np.arange(256, dtype=np.float32) / 255
+        g = THEME.get("grade")
+
+        def con(v, a):
+            return 0.5 + (v - 0.5) * a
+        if g == "cool":
+            r, gg, b = con(x, 1.06), con(x, 1.06), con(x, 1.06) + 0.025
+        elif g == "warm":
+            r, gg, b = x * 1.03 + 0.03, x * 0.99 + 0.012, x * 0.86 + 0.01
+        elif g == "teal":
+            r, gg, b = con(x, 1.08) * 0.9, con(x, 1.08) * 1.0, con(x, 1.08) + 0.04
+        elif g == "contrast":
+            r = gg = b = x - 0.55 * np.sin(2 * np.pi * x) / (2 * np.pi)
+        else:
+            r = gg = b = x
+        lut = np.stack([r, gg, b], -1)
+        _PAT["lut"] = (np.clip(lut, 0, 1) * 255).astype(np.uint8).reshape(1, 256, 3)
+    return _PAT["lut"]
+
+
+def _grain(fi):
+    if "grain" not in _PAT:
+        rng = np.random.default_rng(3)
+        _PAT["grain"] = [np.repeat(rng.normal(128, 40, (H, W, 1)).clip(0, 255).astype(np.uint8), 3, 2)
+                         for _ in range(3)]
+    return _PAT["grain"][fi % 3]
+
+
+def _scan():
+    if "scan" not in _PAT:
+        m = np.full((H, W, 3), 255, np.uint8)
+        m[::4] = 222
+        m[1::4] = 238
+        _PAT["scan"] = m
+    return _PAT["scan"]
+
+
+def _txt(key, text, size, kind="xb", color="white", max_w=960, shadow=False, upper=False):
+    k = ("txt", key, text, size, kind, color)
+    if k not in _PAT:
+        _PAT[k] = text_sprite(text, size=size, kind=kind, color=color, max_w=max_w, shadow=shadow, upper=upper)
+    return _PAT[k]
+
+
+def _panel(f, x0, y0, x1, y1, color, a=0.8):
+    x0, y0, x1, y1 = max(0, int(x0)), max(0, int(y0)), min(W, int(x1)), min(H, int(y1))
+    if x1 > x0 and y1 > y0:
+        roi = f[y0:y1, x0:x1]
+        roi[:] = cv2.addWeighted(roi, 1 - a, np.full_like(roi, color), a, 0)
+
+
+def caption_chunks(b):
+    if hasattr(b, "_caps"):
+        return b._caps
+    ws = [w for w in b.words if w[2].strip()]
+    groups, cur = [], []
+    for w in ws:
+        cur.append(w)
+        if len(cur) >= 6 or (len(cur) >= 2 and re.search(r"[.,;:!?…]$", w[2])):
+            groups.append(cur)
+            cur = []
+    if cur:
+        groups.append(cur)
+    caps = []
+    for gi, g in enumerate(groups):
+        t0 = LEAD + g[0][0]
+        t1 = LEAD + (groups[gi + 1][0][0] if gi + 1 < len(groups) else b.speech + 0.25)
+        caps.append((t0, t1, " ".join(w[2] for w in g).strip(" ,")))
+    b._caps = caps
+    return caps
+
+
+def draw_captions(f, b, t, style):
+    if b.spec.get("kind") == "cta":
+        return
+    for t0, t1, text in caption_chunks(b):
+        if t0 <= t < t1:
+            text = re.sub(r"[\[\]]", "", text)
+            if style == "box":
+                s = _txt("cap", text, 46, "xb", "white", 880)
+                h, w = s.a.shape[:2]
+                cy = 1765
+                _panel(f, W / 2 - w / 2 - 22, cy - h / 2 + 4, W / 2 + w / 2 + 22, cy + h / 2 - 4, (10, 22, 48), 0.86)
+                cv2.rectangle(f, (int(W / 2 - w / 2 - 22), int(cy - h / 2 + 4)),
+                              (int(W / 2 - w / 2 - 12), int(cy + h / 2 - 4)), C["red"], -1)
+                blit(f, s.a, W / 2, cy, 1.0)
+            else:
+                s = _txt("cap", text, 44, "semi", "white", 900)
+                h, w = s.a.shape[:2]
+                cy = 1765
+                _panel(f, W / 2 - w / 2 - 14, cy - h / 2 + 8, W / 2 + w / 2 + 14, cy + h / 2 - 8, (0, 0, 0), 0.55)
+                cv2.rectangle(f, (int(W / 2 - w / 2 - 14), int(cy + h / 2 - 8)),
+                              (int(W / 2 + w / 2 + 14), int(cy + h / 2 - 4)), C["lime"], -1)
+                blit(f, s.a, W / 2, cy, 1.0)
+            return
+
+
+OV = {"channel": "TÀI CHÍNH VIỆT", "series": "", "date": ""}
+
+
+def post(f, beats, i, T, total):
+    th = THEME
+    if th.get("grade"):
+        f = cv2.LUT(f, _lut())
+    ov = th.get("overlay")
+    if not ov:
+        return f
+    b = beats[i]
+    n = len(beats)
+    prog = clamp(T / max(total, 1))
+    fi = int(T * FPS)
+    if ov == "bantin":
+        ch = _txt("ch", OV["channel"].upper(), 34, "black", "white")
+        sr = _txt("sr", (OV["series"] or "BẢN TIN").upper(), 30, "xb", "white")
+        dt = _txt("dt", OV["date"], 28, "semi", "lime")
+        y0, h = 150, 62
+        x = 60
+        cv2.rectangle(f, (x, y0), (x + ch.a.shape[1] + 20, y0 + h), C["red"], -1)
+        blit(f, ch.a, x + 10, y0 + h / 2, 1.0, anchor=(0, 0.5))
+        x2 = x + ch.a.shape[1] + 20
+        _panel(f, x2, y0, x2 + sr.a.shape[1] + dt.a.shape[1] + 30, y0 + h, (10, 22, 48), 0.9)
+        blit(f, sr.a, x2 + 8, y0 + h / 2, 1.0, anchor=(0, 0.5))
+        blit(f, dt.a, x2 + sr.a.shape[1] + 18, y0 + h / 2, 1.0, anchor=(0, 0.5))
+        cv2.rectangle(f, (60, y0 + h + 10), (W - 60, y0 + h + 15), (40, 52, 80), -1)
+        cv2.rectangle(f, (60, y0 + h + 10), (60 + int((W - 120) * prog), y0 + h + 15), C["lime"], -1)
+    elif ov == "hoso":
+        f = cv2.addWeighted(f, 1.0, _grain(fi), 0.09, -0.09 * 128)
+        f[:110] = (f[:110] * 0.08).astype(np.uint8)
+        f[H - 110:] = (f[H - 110:] * 0.08).astype(np.uint8)
+        lab = _txt("hs", f"HỒ SƠ  ·  {OV['date']}", 30, "semi_i", "lime")
+        blit(f, lab.a, W / 2, 62, 1.0)
+        no = _txt("hsn", f"{OV['channel'].upper()}   —   {i + 1:02d} / {n:02d}", 24, "semi", "gray")
+        blit(f, no.a, W / 2, H - 56, 1.0)
+    elif ov == "dulieu":
+        f = cv2.multiply(f, _scan(), scale=1 / 255)
+        a, L, th_ = C["lime"], 64, 4
+        for (x, y, dx, dy) in [(48, 140, 1, 1), (W - 48, 140, -1, 1), (48, H - 170, 1, -1), (W - 48, H - 170, -1, -1)]:
+            cv2.line(f, (x, y), (x + dx * L, y), a, th_)
+            cv2.line(f, (x, y), (x, y + dy * L), a, th_)
+        if (fi // 15) % 2 == 0:
+            cv2.circle(f, (86, 186), 9, C["red"], -1, cv2.LINE_AA)
+        tc = _txt("tc", f"LIVE  {int(T) // 60:02d}:{int(T) % 60:02d}", 28, "semi", "white")
+        blit(f, tc.a, 104, 186, 1.0, anchor=(0, 0.5))
+        no = _txt("no", f"{i + 1:02d}/{n:02d}", 28, "semi", "lime")
+        blit(f, no.a, W - 76, 186, 1.0, anchor=(1, 0.5))
+    elif ov == "tapchi":
+        big = _txt("ch5", f"{i + 1:02d}", 66, "black", "lime")
+        tot = _txt("ch5t", f"/ {n:02d}", 30, "semi", "gray")
+        blit(f, big.a, 64, 190, 1.0, anchor=(0, 0.5))
+        blit(f, tot.a, 64 + big.a.shape[1] - 14, 200, 1.0, anchor=(0, 0.5))
+        nm = _txt("nm5", OV["channel"].upper(), 24, "xb", "white")
+        blit(f, nm.a, W - 64, 190, 1.0, anchor=(1, 0.5))
+        cv2.line(f, (W - 64 - nm.a.shape[1] + 10, 214), (W - 74, 214), C["lime"], 2)
+        cv2.rectangle(f, (0, H - 7), (int(W * prog), H), C["lime"], -1)
+    cs = th.get("captions")
+    if cs:
+        local = T - b.start
+        draw_captions(f, b, local, cs)
+    return f
+
+
+# ---------------------------------------------------------------- thumbnail
+def make_thumbnail(story, images, out, ai_keys=()):
+    """Ảnh bìa 1080x1920 theo mẫu edit đang dùng."""
+    th = THEME
+    paths = [images.get(story.get("thumb_img"))] + [images[k] for k in images if k not in ai_keys] + list(images.values())
+    bgp = next((p for p in paths if p and Path(p).exists()), None)
+    if bgp:
+        im = cv2.cvtColor(cv2.imread(str(bgp)), cv2.COLOR_BGR2RGB)
+        s = max(W / im.shape[1], H / im.shape[0])
+        im = cv2.resize(im, (math.ceil(im.shape[1] * s), math.ceil(im.shape[0] * s)), interpolation=cv2.INTER_AREA)
+        y0, x0 = (im.shape[0] - H) // 3, (im.shape[1] - W) // 2
+        f = np.ascontiguousarray(im[y0:y0 + H, x0:x0 + W])
+    else:
+        f = np.ascontiguousarray(pattern_image()[:H, :W]) if th["pattern"] != "grid" else np.full((H, W, 3), C["bg"], np.uint8)
+    # nền tối dần xuống dưới để chữ nổi
+    g = np.clip((np.arange(H, dtype=np.float32) - H * 0.28) / (H * 0.42), 0, 1)[:, None, None] * 0.9
+    base = np.empty_like(f)
+    base[:] = C["bg"]
+    f = (f * (1 - g) * 0.92 + base * g).astype(np.uint8)
+    f = cv2.multiply(f, vignette(), scale=1 / 255)
+    if th.get("grade"):
+        f = cv2.LUT(f, _lut())
+    head = story.get("thumb_text") or (story["beats"][0].get("title") if story.get("beats") else "") or story.get("title", "")
+    head = head.replace("\n", " ")
+    size = 150
+    while True:
+        hs = text_sprite(head, size=size, kind="black", color="white", max_w=980, upper=True)
+        if (hs.a.shape[0] <= 640 and hs.a.shape[1] <= W - 20) or size <= 70:
+            break
+        size -= 8
+    cy = 1180
+    blit(f, hs.a, W / 2, cy, 1.0)
+    top = cy - hs.a.shape[0] / 2
+    tag = (story.get("series") or th["name"]).upper()
+    ts = text_sprite(tag, size=34, kind="xb", color="black" if th["id"] != 3 else "black", shadow=False)
+    tw, tt = ts.a.shape[1], ts.a.shape[0]
+    y = int(top - 40)
+    cv2.rectangle(f, (int(W / 2 - tw / 2), y - tt // 2 + 8), (int(W / 2 + tw / 2), y + tt // 2 - 8), C["lime"], -1)
+    blit(f, ts.a, W / 2, y, 1.0)
+    sub = story.get("title", "")
+    if sub and norm(sub) != norm(re.sub(r"\[/?\w+\]", "", head)):
+        ss_ = text_sprite(sub, size=46, kind="semi", color="white", max_w=920)
+        if ss_.a.shape[0] < 260:
+            blit(f, ss_.a, W / 2, cy + hs.a.shape[0] / 2 + ss_.a.shape[0] / 2 + 10, 1.0)
+    chs = text_sprite(OV["channel"].upper(), size=36, kind="black", color="lime", shadow=True)
+    blit(f, chs.a, W / 2, 1790, 1.0)
+    cv2.line(f, (int(W / 2 - 60), 1830), (int(W / 2 + 60), 1830), C["lime"], 4)
+    # dấu nhận diện từng mẫu
+    if th["id"] == 2:
+        lab = text_sprite("BẢN TIN", size=40, kind="black", color="white", shadow=False)
+        cv2.rectangle(f, (60, 150), (60 + lab.a.shape[1] + 10, 222), C["red"], -1)
+        blit(f, lab.a, 65, 186, 1.0, anchor=(0, 0.5))
+    elif th["id"] == 3:
+        st = stamp_sprite("HỒ SƠ", color="lime", size=80)
+        blit(f, np.ascontiguousarray(np.rot90(st.a, 0)), 820, 300, 1.0)
+        f[:90] = 0
+        f[H - 90:] = 0
+    elif th["id"] == 4:
+        for (x, y, dx, dy) in [(48, 140, 1, 1), (W - 48, 140, -1, 1), (48, H - 170, 1, -1), (W - 48, H - 170, -1, -1)]:
+            cv2.line(f, (x, y), (x + dx * 80, y), C["lime"], 5)
+            cv2.line(f, (x, y), (x, y + dy * 80), C["lime"], 5)
+    elif th["id"] == 5:
+        cv2.rectangle(f, (36, 36), (W - 36, H - 36), C["lime"], 3)
+    Image.fromarray(f).save(out, quality=92)
+    return out
 
 
 # ------------------------------------------------------------------ dựng
@@ -1987,6 +2493,13 @@ def make_beats(story, infos, images, ai_keys, work):
 
 
 def compose(beats, T, total):
+    i = 0
+    while i + 1 < len(beats) and beats[i + 1].start <= T:
+        i += 1
+    return post(_compose(beats, T, total), beats, i, T, total)
+
+
+def _compose(beats, T, total):
     i = 0
     while i + 1 < len(beats) and beats[i + 1].start <= T:
         i += 1
@@ -2011,6 +2524,8 @@ def compose(beats, T, total):
 
 def render_chunk(args):
     story, infos, images, ai_keys, work, f0, f1, part = args
+    apply_theme(story.get("edit_template"))
+    OV.update(story.get("_ov", {}))
     beats, total = make_beats(story, infos, images, ai_keys, work)
     tmp, out = work / f"part{part:02d}.tmp.mp4", work / f"part{part:02d}.mp4"
     p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
@@ -2075,6 +2590,12 @@ def prepare(story, work, images, use_tts=True):
 
 def build(story, work, images, out_path, use_tts=True, workers=2, ai_keys=()):
     ensure_fonts()
+    apply_theme(story.get("edit_template") or os.getenv("EDIT_TEMPLATE") or 1)
+    import datetime as _dt
+    OV.update(channel=story.get("channel_name") or "Tài chính Việt", series=story.get("series") or "",
+              date=(_dt.datetime.utcnow() + _dt.timedelta(hours=7)).strftime("%d.%m.%Y"))
+    story = theme_story(story)
+    story["_ov"] = dict(OV)
     if any((b.get("kind") == "map" or (b.get("bg") or {}).get("type") == "map") for b in story["beats"]):
         load_map()
         build_satellite(story)
@@ -2111,15 +2632,19 @@ def build(story, work, images, out_path, use_tts=True, workers=2, ai_keys=()):
         st = int((b.start + LEAD) * SR)
         v = info["pcm"]
         voice[st:st + len(v)] += v[:max(0, n - st)]
-        if b.i > 0 and b.enter in ("whip", "whip_up", "zoom", "fade"):
-            put(fx, "whoosh", b.start - 0.28, 0.9 if b.enter != "fade" else 0.4)
+        if b.i > 0 and b.enter in ("whip", "whip_up", "zoom", "fade", "push", "push_up", "wipe", "spin", "slices",
+                                    "iris", "burn"):
+            put(fx, "whoosh", b.start - 0.28, 0.4 if b.enter in ("fade", "burn") else 0.9)
+        if b.enter == "glitch":
+            put(fx, "swish", b.start - 0.15, 1.6)
+            put(fx, "alert", b.start - 0.05, 0.35)
         if b.enter == "flash":
             put(fx, "stamp", b.start - 0.05, 0.5)
         for tt, kind in b.sfx():
             if kind and tt < b.dur:
                 put(fx, kind, b.start + tt)
     voice = voice / (np.max(np.abs(voice)) or 1) * 0.89
-    music = music_bed(total + 1)[:n]
+    music = music_bed(total + 1, THEME.get("bpm", 100))[:n]
     env = np.convolve(np.abs(voice), np.ones(4410) / 4410, "same")
     mix = voice + 0.55 * fx + music * (0.75 - 0.4 * np.clip(env * 12, 0, 1))
     mix = np.tanh(mix * 1.1) * 0.95

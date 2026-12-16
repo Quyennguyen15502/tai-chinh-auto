@@ -34,6 +34,7 @@ PIXABAY_KEY = os.getenv("PIXABAY_API_KEY", "")
 USED_STOCK = set()   # nguồn ảnh thật đã dùng -> ghi nguồn vào mô tả video
 WEBHOOK_URL = os.getenv("N8N_WEBHOOK_URL", "")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+THUMB_URL = ""
 VOICE = os.getenv("TTS_VOICE") or "vi-VN-HoaiMyNeural"   # hoặc vi-VN-NamMinhNeural
 RATE = os.getenv("TTS_RATE") or "+8%"
 AI_BASE_URL = (os.getenv("AI_BASE_URL") or "http://160.30.112.155:8317/v1").rstrip("/")
@@ -434,7 +435,13 @@ def build_video(job, work):
         print("Mẫu video: tinh_bao (motion)")
         images, ai_keys = motion.collect_images(script, work, gen=ai_image if AI_API_KEY else None,
                                                 pexels=stock_image if (PEXELS_KEY or PIXABAY_KEY) else None)
-        return motion.build(script, work, images, work / "final.mp4", use_tts=True, workers=2, ai_keys=ai_keys)
+        out = motion.build(script, work, images, work / "final.mp4", use_tts=True, workers=2, ai_keys=ai_keys)
+        try:
+            motion.make_thumbnail(script, images, work / "thumb.jpg", ai_keys)
+            print("Đã tạo thumbnail")
+        except Exception as e:
+            print("Lỗi tạo thumbnail:", e)
+        return out
     scenes = script["scenes"]
     channel = script.get("channel_name") or "Tài chính Việt"
     tpl = script.get("template") or {}
@@ -502,8 +509,17 @@ def main():
         with open(final, "rb") as f:
             sb("POST", f"/storage/v1/object/videos/{name}", data=f,
                headers={"Content-Type": "video/mp4", "x-upsert": "true"})
+        thumb = work / "thumb.jpg"
+        if thumb.exists():
+            global THUMB_URL
+            with open(thumb, "rb") as f:
+                sb("POST", f"/storage/v1/object/videos/{VIDEO_ID}.jpg", data=f,
+                   headers={"Content-Type": "image/jpeg", "x-upsert": "true"})
+            THUMB_URL = f"{SB_URL}/storage/v1/object/public/videos/{VIDEO_ID}.jpg"
     public_url = f"{SB_URL}/storage/v1/object/public/videos/{name}"
     extra = {}
+    if THUMB_URL:
+        extra["thumbnail_url"] = THUMB_URL
     credits = [c for c in ("Pixabay", "Pexels") if c in USED_STOCK]
     if (job.get("script") or {}).get("style") == "motion":
         credits.append("NASA Earth Observatory (bản đồ vệ tinh)") if any(
@@ -513,6 +529,14 @@ def main():
         extra["description"] = (desc + "\nẢnh: " + ", ".join(credits)).strip()[:4990]
     set_status(status="rendered", video_url=public_url, **extra)
 
+    if WEBHOOK_URL and "/webhook" in WEBHOOK_URL:   # lưu video + thumbnail lên Google Drive (n8n)
+        try:
+            drive = WEBHOOK_URL.split("/webhook")[0] + "/webhook/luu-drive"
+            r = requests.post(drive, json={"video_id": VIDEO_ID}, headers={"X-Webhook-Secret": WEBHOOK_SECRET},
+                              timeout=180)
+            print("Lưu Drive:", r.status_code, r.text[:200])
+        except Exception as e:
+            print("Lưu Drive lỗi:", e)
     if WEBHOOK_URL:
         r = requests.post(WEBHOOK_URL, json={"video_id": VIDEO_ID, "status": "rendered"},
                           headers={"X-Webhook-Secret": WEBHOOK_SECRET}, timeout=60)
