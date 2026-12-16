@@ -30,6 +30,8 @@ VIDEO_ID = os.getenv("VIDEO_ID", "")
 SB_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SB_KEY = os.getenv("SUPABASE_SERVICE_KEY", "")
 PEXELS_KEY = os.getenv("PEXELS_API_KEY", "")
+PIXABAY_KEY = os.getenv("PIXABAY_API_KEY", "")
+USED_STOCK = set()   # nguồn ảnh thật đã dùng -> ghi nguồn vào mô tả video
 WEBHOOK_URL = os.getenv("N8N_WEBHOOK_URL", "")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 VOICE = os.getenv("TTS_VOICE") or "vi-VN-HoaiMyNeural"   # hoặc vi-VN-NamMinhNeural
@@ -154,6 +156,36 @@ def tts(text, out, voice=None, rate=None):
 
 
 # ------------------------------------------------------------------ hình ảnh
+def pixabay_image(keyword, out):
+    """Ảnh chụp thật từ Pixabay (miễn phí), ưu tiên khổ dọc."""
+    if not PIXABAY_KEY or not keyword:
+        return False
+    try:
+        for orient in ("vertical", "all"):
+            r = requests.get("https://pixabay.com/api/", timeout=30, params={
+                "key": PIXABAY_KEY, "q": keyword[:100], "image_type": "photo", "orientation": orient,
+                "safesearch": "true", "per_page": 12, "order": "popular"})
+            hits = [h for h in r.json().get("hits", []) if h.get("largeImageURL")]
+            if hits:
+                h = random.choice(hits[:5])
+                out.write_bytes(requests.get(h["largeImageURL"], timeout=60).content)
+                Image.open(out).verify()
+                USED_STOCK.add("Pixabay")
+                print(f"  ảnh Pixabay: {keyword}")
+                return True
+    except Exception as e:
+        print("Pixabay lỗi:", e)
+    return False
+
+
+def stock_image(keyword, out):
+    """Ảnh thật: Pexels (nếu có key) rồi tới Pixabay."""
+    if PEXELS_KEY and pexels_image(keyword, out):
+        USED_STOCK.add("Pexels")
+        return True
+    return pixabay_image(keyword, out)
+
+
 def pexels_image(keyword, out):
     if not PEXELS_KEY or not keyword:
         return False
@@ -388,7 +420,7 @@ def build_video(job, work):
         import motion
         print("Mẫu video: tinh_bao (motion)")
         images, ai_keys = motion.collect_images(script, work, gen=ai_image if AI_API_KEY else None,
-                                                pexels=pexels_image if PEXELS_KEY else None)
+                                                pexels=stock_image if (PEXELS_KEY or PIXABAY_KEY) else None)
         return motion.build(script, work, images, work / "final.mp4", use_tts=True, workers=2, ai_keys=ai_keys)
     scenes = script["scenes"]
     channel = script.get("channel_name") or "Tài chính Việt"
@@ -458,7 +490,15 @@ def main():
             sb("POST", f"/storage/v1/object/videos/{name}", data=f,
                headers={"Content-Type": "video/mp4", "x-upsert": "true"})
     public_url = f"{SB_URL}/storage/v1/object/public/videos/{name}"
-    set_status(status="rendered", video_url=public_url)
+    extra = {}
+    credits = [c for c in ("Pixabay", "Pexels") if c in USED_STOCK]
+    if (job.get("script") or {}).get("style") == "motion":
+        credits.append("NASA Earth Observatory (bản đồ vệ tinh)") if any(
+            b.get("kind") == "map" for b in job["script"].get("beats", [])) else None
+    desc = job.get("description") or ""
+    if credits and "Ảnh:" not in desc:
+        extra["description"] = (desc + "\nẢnh: " + ", ".join(credits)).strip()[:4990]
+    set_status(status="rendered", video_url=public_url, **extra)
 
     if WEBHOOK_URL:
         r = requests.post(WEBHOOK_URL, json={"video_id": VIDEO_ID, "status": "rendered"},
