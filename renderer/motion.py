@@ -883,6 +883,43 @@ def tts_words(text, out, voice, rate):
     raise RuntimeError("Không tạo được giọng đọc")
 
 
+VIVIBE_URL = "https://api.lucylab.io/json-rpc"
+
+
+def vivibe_tts(text, out, voice_id, speed=1.0):
+    """Giọng Vivibe (API JSON-RPC): tạo job -> chờ xong -> tải audio. Lỗi thì trả False để dùng giọng dự phòng."""
+    import requests
+    import time
+    key = os.getenv("VIVIBE_API_KEY", "")
+    if not key or not voice_id:
+        return False
+    h = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    try:
+        r = requests.post(VIVIBE_URL, headers=h, timeout=60, json={
+            "method": "ttsLongText", "input": {"text": text, "userVoiceId": voice_id, "speed": float(speed)}})
+        res = r.json().get("result") or {}
+        eid = res.get("projectExportId")
+        if not eid:
+            print("  Vivibe lỗi tạo job:", str(r.json())[:200])
+            return False
+        for _ in range(120):                      # tối đa ~4 phút
+            time.sleep(2)
+            st = requests.post(VIVIBE_URL, headers=h, timeout=30, json={
+                "method": "getExportStatus", "input": {"projectExportId": eid}}).json().get("result") or {}
+            if st.get("state") == "completed" and st.get("url"):
+                a = requests.get(st["url"], timeout=120)
+                a.raise_for_status()
+                out.write_bytes(a.content)
+                return out.stat().st_size > 1000
+            if st.get("state") == "failed":
+                print("  Vivibe báo lỗi xuất audio")
+                return False
+        print("  Vivibe quá thời gian chờ")
+    except Exception as e:
+        print("  Vivibe lỗi:", e)
+    return False
+
+
 def mp3_to_pcm(path):
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-f", "s16le", "-ac", "1", "-ar", str(SR), "-"],
                          capture_output=True, check=True).stdout
@@ -1992,13 +2029,31 @@ def prepare(story, work, images, use_tts=True):
     """Lồng tiếng từng beat -> thời lượng + mốc thời gian từng chữ."""
     voice = story.get("voice") or os.getenv("TTS_VOICE") or "vi-VN-HoaiMyNeural"
     rate = story.get("rate") or "+12%"
+    vv_voice = os.getenv("VIVIBE_VOICE_ID") or story.get("vivibe_voice") or "24oEtXGic7NhDjXzmDbDvt"  # Quang Anh
+    vv_speed = float(os.getenv("VIVIBE_SPEED") or story.get("vivibe_speed") or 1.1)
+    vv_files = {}
+    if use_tts and os.getenv("VIVIBE_API_KEY"):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def job(i):
+            f = work / f"vv{i:02d}.audio"
+            return i, (f if vivibe_tts(story["beats"][i]["narration"], f, vv_voice, vv_speed) else None)
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            vv_files = dict(ex.map(job, range(len(story["beats"]))))
+        print("Giọng Vivibe:", sum(1 for v in vv_files.values() if v), "/", len(story["beats"]), "đoạn")
     infos = []
     for i, b in enumerate(story["beats"]):
-        if use_tts:
+        exact = False                               # mốc chữ thật từ edge-tts -> không cắt khoảng lặng đầu
+        if use_tts and vv_files.get(i):
+            pcm = mp3_to_pcm(vv_files[i])
+            words = []                              # Vivibe không trả mốc từng chữ -> chia theo độ dài
+        elif use_tts:
             mp3 = work / f"v{i:02d}.mp3"
             words = tts_words(b["narration"], mp3, voice, rate)
             pcm = mp3_to_pcm(mp3)
             words = [w for w in words if w[2]]
+            exact = len(words) >= 2
+        if use_tts:
             if len(words) < 2:
                 toks = b["narration"].split()
                 tot = sum(len(x) + 1 for x in toks)
@@ -2009,6 +2064,9 @@ def prepare(story, work, images, use_tts=True):
         else:
             pcm, words = fake_speech(b["narration"])
         nz = np.nonzero(np.abs(pcm) > 0.01)[0]
+        if len(nz) and nz[0] > int(0.15 * SR) and not exact:   # bỏ khoảng lặng đầu (giọng Vivibe)
+            cut = nz[0] - int(0.05 * SR)
+            pcm, nz = pcm[cut:], nz - cut
         speech = (nz[-1] + 1) / SR if len(nz) else len(pcm) / SR
         infos.append({"pcm": pcm[:int(speech * SR) + 1], "words": words, "speech": speech})
         print(f"Beat {i + 1}: {speech:.1f}s – {b['narration'][:50]}")
