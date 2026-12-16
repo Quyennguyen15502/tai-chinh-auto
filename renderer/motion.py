@@ -922,12 +922,22 @@ def vivibe_tts(text, out, voice_id, speed=1.0):
         return False
     h = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     try:
-        r = requests.post(VIVIBE_URL, headers=h, timeout=60, json={
-            "method": "ttsLongText", "input": {"text": text, "userVoiceId": voice_id, "speed": float(speed)}})
-        res = r.json().get("result") or {}
-        eid = res.get("projectExportId")
+        eid = None
+        for _try in range(40):                     # Vivibe chỉ cho 1 job cùng lúc -> chờ job trước xong
+            r = requests.post(VIVIBE_URL, headers=h, timeout=60, json={
+                "method": "ttsLongText", "input": {"text": text, "userVoiceId": voice_id, "speed": float(speed)}})
+            js = r.json()
+            eid = (js.get("result") or {}).get("projectExportId")
+            if eid:
+                break
+            msg = str(js)
+            if "in progress" in msg or "already have" in msg or "rate" in msg.lower():
+                time.sleep(4)
+                continue
+            print("  Vivibe lỗi tạo job:", msg[:200])
+            return False
         if not eid:
-            print("  Vivibe lỗi tạo job:", str(r.json())[:200])
+            print("  Vivibe bận quá lâu")
             return False
         for _ in range(120):                      # tối đa ~4 phút
             time.sleep(2)
@@ -2553,9 +2563,15 @@ def prepare(story, work, images, use_tts=True):
         def job(i):
             f = work / f"vv{i:02d}.audio"
             return i, (f if vivibe_tts(story["beats"][i]["narration"], f, vv_voice, vv_speed) else None)
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        with ThreadPoolExecutor(max_workers=1) as ex:          # tuần tự: Vivibe chỉ xử lý 1 job/lần
             vv_files = dict(ex.map(job, range(len(story["beats"]))))
-        print("Giọng Vivibe:", sum(1 for v in vv_files.values() if v), "/", len(story["beats"]), "đoạn")
+        for i in [k for k, v in vv_files.items() if not v]:    # thử lại đoạn lỗi
+            vv_files[i] = job(i)[1]
+        ok = sum(1 for v in vv_files.values() if v)
+        print("Giọng Vivibe:", ok, "/", len(story["beats"]), "đoạn")
+        if ok < len(story["beats"]):                          # không trộn 2 giọng trong 1 video
+            print("Vivibe thiếu đoạn -> dùng giọng dự phòng cho cả video")
+            vv_files = {}
     infos = []
     for i, b in enumerate(story["beats"]):
         exact = False                               # mốc chữ thật từ edge-tts -> không cắt khoảng lặng đầu
