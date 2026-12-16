@@ -54,10 +54,49 @@ FONT_FILES = {"black": "Mont-BlackItalic.ttf", "xbi": "Mont-XBoldItalic.ttf",
 _GF = "https://github.com/google/fonts/raw/main/ofl/montserrat/"
 
 
+def fetch(url, dest, tries=4, timeout=90):
+    """Tải file có thử lại (mạng runner đôi khi chập chờn)."""
+    import requests
+    import time
+    last = None
+    for k in range(tries):
+        try:
+            with requests.get(url, timeout=timeout, stream=True) as r:
+                r.raise_for_status()
+                tmp = Path(str(dest) + ".part")
+                with open(tmp, "wb") as fh:
+                    for ch in r.iter_content(1 << 20):
+                        fh.write(ch)
+                tmp.rename(dest)
+                return True
+        except Exception as e:
+            last = e
+            print(f"  tải lỗi ({k + 1}/{tries}) {url.split('/')[-1]}: {e}")
+            time.sleep(3 * (k + 1))
+    raise RuntimeError(f"Không tải được {url}: {last}")
+
+
+NOTO = {"black": "NotoSans-BlackItalic.ttf", "xbi": "NotoSans-ExtraBoldItalic.ttf", "semi_i": "NotoSans-SemiBoldItalic.ttf",
+        "xb": "NotoSans-ExtraBold.ttf", "semi": "NotoSans-SemiBold.ttf"}
+
+
 def ensure_fonts():
     if all((FONT_DIR / f).exists() for f in FONT_FILES.values()):
         return
-    import requests
+    try:
+        _ensure_montserrat()
+    except Exception as e:  # không tải được Montserrat -> dùng Noto Sans có sẵn (đủ dấu tiếng Việt)
+        print("Dùng font Noto thay Montserrat:", e)
+        import glob as _g
+        for k, n in NOTO.items():
+            hits = _g.glob(f"/usr/share/fonts/**/{n}", recursive=True) or \
+                _g.glob("/usr/share/fonts/**/NotoSans-Bold*.ttf", recursive=True) or \
+                _g.glob("/usr/share/fonts/**/DejaVuSans-Bold*.ttf", recursive=True)
+            if hits:
+                FONT_FILES[k] = hits[0]
+
+
+def _ensure_montserrat():
     from fontTools.ttLib import TTFont
     from fontTools.varLib.instancer import instantiateVariableFont
     FONT_DIR.mkdir(parents=True, exist_ok=True)
@@ -65,7 +104,7 @@ def ensure_fonts():
     for name in ("Montserrat-Italic%5Bwght%5D.ttf", "Montserrat%5Bwght%5D.ttf"):
         p = FONT_DIR / name.replace("%5B", "[").replace("%5D", "]")
         if not p.exists():
-            p.write_bytes(requests.get(_GF + name, timeout=120).content)
+            fetch(_GF + name, p)
         src["i" if "Italic" in name else "r"] = p
     for key, w, f in [("i", 900, "black"), ("i", 800, "xbi"), ("i", 600, "semi_i"),
                       ("r", 800, "xb"), ("r", 600, "semi")]:
@@ -78,7 +117,8 @@ _fonts = {}
 def font(kind, size):
     key = (kind, int(size))
     if key not in _fonts:
-        _fonts[key] = ImageFont.truetype(str(FONT_DIR / FONT_FILES.get(kind, FONT_FILES["xbi"])), int(size))
+        f = FONT_FILES.get(kind, FONT_FILES["xbi"])
+        _fonts[key] = ImageFont.truetype(f if f.startswith("/") else str(FONT_DIR / f), int(size))
     return _fonts[key]
 
 
@@ -900,11 +940,8 @@ def load_map():
         return _MAP
     if not MAP_CACHE.exists():
         try:
-            import requests
             MAP_CACHE.parent.mkdir(parents=True, exist_ok=True)
-            r = requests.get(MAP_URL, timeout=120)
-            r.raise_for_status()
-            MAP_CACHE.write_bytes(r.content)
+            fetch(MAP_URL, MAP_CACHE)
         except Exception as e:
             print("Không tải được bản đồ, dùng bản đồ giả:", e)
     if not MAP_CACHE.exists():
@@ -956,14 +993,9 @@ def build_satellite(story):
         return True
     try:
         if not SAT_SRC.exists():
-            import requests
             SAT_SRC.parent.mkdir(parents=True, exist_ok=True)
             print("Tải ảnh vệ tinh NASA Blue Marble...")
-            with requests.get(SAT_URL, timeout=600, stream=True) as r:
-                r.raise_for_status()
-                with open(SAT_SRC, "wb") as fh:
-                    for ch in r.iter_content(1 << 20):
-                        fh.write(ch)
+            fetch(SAT_URL, SAT_SRC, timeout=300)
         src = cv2.imread(str(SAT_SRC), cv2.IMREAD_COLOR)
         if src is None:
             raise RuntimeError("không đọc được ảnh vệ tinh")
