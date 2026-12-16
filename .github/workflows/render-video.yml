@@ -23,6 +23,9 @@ jobs:
       SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
       PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
       PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+      VIVIBE_API_KEY: ${{ secrets.VIVIBE_API_KEY }}
+      VIVIBE_VOICE_ID: ${{ vars.VIVIBE_VOICE_ID }}
+      VIVIBE_SPEED: ${{ vars.VIVIBE_SPEED }}
       AI_API_KEY: ${{ secrets.AI_API_KEY }}
       AI_BASE_URL: ${{ vars.AI_BASE_URL }}
       AI_IMAGE_MODELS: ${{ vars.AI_IMAGE_MODELS }}
