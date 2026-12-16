@@ -809,7 +809,12 @@ class Stamp(El):
         super().__init__(spec, beat)
         sp = stamp_sprite(spec["text"], spec.get("color", "red"), spec.get("size", 86))
         im = Image.fromarray(sp.a).rotate(float(spec.get("rot", 8)), resample=Image.BICUBIC, expand=True)
+        maxw = W - 100                       # mộc chữ dài: thu nhỏ cho vừa khung
+        if im.width > maxw:
+            im = im.resize((maxw, int(im.height * maxw / im.width)), Image.LANCZOS)
         self.spr = Sprite(pil_to_np(im))
+        half = self.spr.a.shape[1] / 2      # giữ trọn trong khung ngang
+        self.x = min(max(self.x, half + 40), W - half - 40)
 
     def sfx(self):
         return [(self.t0, "stamp")]
