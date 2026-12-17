@@ -677,7 +677,7 @@ class Number(El):
             return
         pin, pout = lf
         s = self.s
-        v = float(s["value"]) * e_out(pin / float(s.get("count", 0.9)))
+        v = (num(s["value"]) or 0.0) * e_out(pin / float(s.get("count", 0.9)))
         txt = f"{s.get('prefix', '')}{fmt_num(v, int(s.get('dec', 0)))}{s.get('suffix', '')}"
         if txt not in self.cache:
             self.cache[txt] = text_sprite(txt, size=s.get("size", 220), kind="black", color=s.get("color", "lime"))
@@ -1588,7 +1588,9 @@ def _expand(spec):
             st = spec["stamp"]
             E.append({"type": "stamp", "text": st["text"], "color": st.get("color", "red"), "x": 770, "y": 520,
                       "rot": 8, **_cue(st, 0, 2, 0.2, 0.5)})
-        if spec.get("flags"):
+        if len(spec.get("flags") or []) == 1:
+            E.append({"type": "flag", "kind": spec["flags"][0], "x": 540, "y": 1340, "w": 220, "at": 0.3})
+        elif spec.get("flags"):
             a, b = spec["flags"][:2]
             E.append({"type": "flag", "kind": a, "x": 300, "y": 1340, "w": 220, "at": 0.3})
             E.append({"type": "flag", "kind": b, "x": 780, "y": 1340, "w": 220, "at": 0.45})
@@ -1636,7 +1638,9 @@ def _expand(spec):
         s["bg"] = _bg(spec)
         if title:
             T(title, 520, spec.get("size", 66), out="end")
-        E.append({"type": "number", "value": spec["value"], "dec": spec.get("dec", 0), "prefix": spec.get("prefix", ""),
+        if num(spec.get("value")) is None:
+            raise ValueError("number thiếu số")
+        E.append({"type": "number", "value": num(spec["value"]), "dec": spec.get("dec", 0), "prefix": spec.get("prefix", ""),
                   "suffix": spec.get("suffix", ""), "y": 880, "size": spec.get("value_size", 230),
                   "color": spec.get("color", "lime"), "label": spec.get("label"), "label_size": 54,
                   **_cue({"cue": spec.get("cue")}, 0, 2, 0.15, 0.5)})
@@ -1651,7 +1655,9 @@ def _expand(spec):
         s["bg"] = _bg(spec)
         if title:
             T(title, 400, spec.get("size", 64), out="end")
-        items = spec["items"]
+        items = [dict(it, value=num(it.get("value"))) for it in spec["items"] if num(it.get("value")) is not None]
+        if not items:
+            raise ValueError("bars không có số hợp lệ")
         n = len(items)
         its = []
         for i, it in enumerate(items):
@@ -1659,7 +1665,7 @@ def _expand(spec):
             d["at"] = it.get("cue") or {"auto": _auto(i, n, 0.1, 0.75)}
             its.append(d)
         E.append({"type": "bars", "x": 540, "y": 1040, "w": 900, "h": 900, "unit": spec.get("unit", "%"),
-                  "dec": spec.get("dec", 1), "max": spec.get("max", max(i["value"] for i in items)), "at": 0.1,
+                  "dec": spec.get("dec", 1), "max": num(spec.get("max")) or max(i["value"] for i in items), "at": 0.1,
                   "items": its})
         if spec.get("note"):
             E.append({"type": "title", "text": spec["note"], "font": "semi_i", "y": 1660, "size": 32, "color": "gray",
@@ -1727,8 +1733,8 @@ def _expand(spec):
             T(f"[g]{spec['tag']}", 390, 150, anim="pop", at=0.05)
         if title:
             T(title, 580, spec.get("size", 90), at=0.1, out="end")
-        if spec.get("value") is not None:
-            E.append({"type": "number", "value": spec["value"], "dec": spec.get("dec", 0), "suffix": spec.get("suffix", ""),
+        if num(spec.get("value")) is not None:
+            E.append({"type": "number", "value": num(spec["value"]), "dec": spec.get("dec", 0), "suffix": spec.get("suffix", ""),
                       "prefix": spec.get("prefix", ""), "y": 880, "size": 250, "color": spec.get("color", "lime"),
                       "label": spec.get("label"), **_cue({"cue": spec.get("cue")}, 0, 2, 0.15, 0.4)})
         items = spec.get("items", [])[:3]
@@ -2054,6 +2060,22 @@ THEMES = {
 THEME = dict(THEMES[1], id=1)
 _BASE_C = dict(C)
 _PAT = {}
+
+
+def num(v):
+    """Đọc số an toàn từ kịch bản AI: 74, "74", "1,5", "12%", "" -> None khi không đọc được."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    t = re.sub(r"[^0-9,.\-]", "", str(v))
+    if t.count(",") == 1 and "." not in t:
+        t = t.replace(",", ".")
+    t = t.replace(",", "")
+    try:
+        return float(t)
+    except ValueError:
+        return None
 
 
 VN_ROUTE = ({"name": "Hà Nội", "lon": 105.85, "lat": 21.03}, {"name": "TP.HCM", "lon": 106.70, "lat": 10.78})
