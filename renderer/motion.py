@@ -929,7 +929,7 @@ def vivibe_tts(text, out, voice_id, speed=1.0):
     h = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     try:
         eid = None
-        for _try in range(40):                     # Vivibe chỉ cho 1 job cùng lúc -> chờ job trước xong
+        for _try in range(100):                    # Vivibe chỉ cho 1 job cùng lúc -> chờ job trước xong
             r = requests.post(VIVIBE_URL, headers=h, timeout=60, json={
                 "method": "ttsLongText", "input": {"text": text, "userVoiceId": voice_id, "speed": float(speed)}})
             js = r.json()
@@ -2585,7 +2585,7 @@ def _compose(beats, T, total):
 
 def render_chunk(args):
     story, infos, images, ai_keys, work, f0, f1, part = args
-    apply_theme(story.get("edit_template"))
+    apply_theme(1)
     OV.update(story.get("_ov", {}))
     beats, total = make_beats(story, infos, images, ai_keys, work)
     tmp, out = work / f"part{part:02d}.tmp.mp4", work / f"part{part:02d}.mp4"
