@@ -2876,23 +2876,38 @@ class Board:
         return (x0 + x1) / 2, (y0 + y1) / 2, max(0.18, z)
 
     def _camera_keys(self):
+        """Camera bám theo từng ô (hoặc nhóm ô rẽ nhánh) ngay lúc nó hiện, như kênh mẫu."""
         self.keys = []
         seen = []
         for b in self.beats:
-            seen += b.bnodes
-            if not seen:
-                continue
             if b.spec.get("overview") or not b.bnodes:
-                cx, cy, z = self._fit(seen, 0.88, 0.62, 0.95)
-            else:
-                foc = list(b.bnodes)
-                if len(foc) == 1 and foc[0]["parent"] is not None:
-                    foc.append(foc[0]["parent"])
+                seen += b.bnodes
+                if seen:
+                    cx, cy, z = self._fit(seen, 0.88, 0.62, 0.95)
+                    self.keys.append((b.start - 0.1, cx, cy, z))
+                continue
+            groups = []
+            for n in sorted(b.bnodes, key=lambda q: q["t"]):
+                g = next((g for g in groups if g[0]["parent"] is n["parent"] and g[0]["dir"] == n["dir"]
+                          and n["parent"] is not None), None)
+                if g:
+                    g.append(n)
+                else:
+                    groups.append([n])
+            for g in groups:
+                foc = list(g) + ([g[0]["parent"]] if g[0]["parent"] is not None else [])
                 cx, cy, z = self._fit(foc, 0.9, 0.56, 1.08)
-                if len(b.bnodes) == 1:
-                    n = b.bnodes[0]
-                    cx, cy = lerp(cx, n["x"], 0.55), lerp(cy, n["y"], 0.55)
-            self.keys.append((b.start - 0.1, cx, cy, z, b))
+                if len(g) == 1:
+                    cx, cy = lerp(cx, g[0]["x"], 0.6), lerp(cy, g[0]["y"], 0.6)
+                t = min(n["t"] for n in g) - 0.45
+                if self.keys and t < self.keys[-1][0] + 0.9:
+                    t = self.keys[-1][0] + 0.9 if g is not groups[0] else max(t, self.keys[-1][0] + 0.3)
+                self.keys.append((t, cx, cy, z))
+                for n in g:
+                    n["t"] = max(n["t"], t + 0.35)
+            seen += b.bnodes
+        if not self.keys:
+            self.keys.append((0.0, 0.0, 0.0, 1.0))
 
     def camera(self, T):
         idx = 0
