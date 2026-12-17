@@ -2427,7 +2427,7 @@ def post(f, beats, i, T, total):
         f = cv2.LUT(f, _lut())
     ov = th.get("overlay")
     if not ov:
-        return cv2.addWeighted(f, 1.0, _grain(int(T * FPS)), 0.07, -0.07 * 128)
+        return cv2.addWeighted(f, 1.0, _grain(int(T * FPS) // 2), 0.04, -0.04 * 128)
     b = beats[i]
     n = len(beats)
     prog = clamp(T / max(total, 1))

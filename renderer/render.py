@@ -499,6 +499,17 @@ def main():
         work = Path(tmp)
         final = build_video(job, work)
         size_mb = final.stat().st_size / 1e6
+        if size_mb > 44:                       # Supabase giới hạn 50 MB/file -> nén lại theo bitrate
+            dur = duration(final)
+            vbr = int((42e6 * 8 / dur - 160e3) / 1000)
+            small = work / "final_small.mp4"
+            run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(final), "-c:v", "libx264", "-preset", "medium",
+                 "-b:v", f"{vbr}k", "-maxrate", f"{int(vbr * 1.3)}k", "-bufsize", f"{vbr * 2}k",
+                 "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(small)])
+            print(f"Nén lại: {size_mb:.1f} MB -> {small.stat().st_size / 1e6:.1f} MB")
+            final.unlink()
+            small.rename(final)
+            size_mb = final.stat().st_size / 1e6
         print(f"Video xong: {duration(final):.1f}s, {size_mb:.1f} MB")
         if SAMPLE_MODE:
             dest = HERE / f"sample_{job.get('template_id', 'output')}.mp4"
