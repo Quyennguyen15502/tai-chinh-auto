@@ -2056,6 +2056,29 @@ _BASE_C = dict(C)
 _PAT = {}
 
 
+VN_ROUTE = ({"name": "Hà Nội", "lon": 105.85, "lat": 21.03}, {"name": "TP.HCM", "lon": 106.70, "lat": 10.78})
+
+
+def ensure_map_intro(story):
+    """Luôn có cảnh bản đồ vệ tinh ở đoạn mở đầu (3 cảnh đầu)."""
+    import copy
+    beats = story.get("beats") or []
+    if any(b.get("kind") == "map" for b in beats[:3]):
+        return story
+    s = copy.deepcopy(story)
+    for i in (0, 1):
+        if i < len(s["beats"]) and s["beats"][i].get("kind") == "headline":
+            b = s["beats"][i]
+            fr, to = VN_ROUTE
+            b.update(kind="map", **{"from": dict(fr), "to": dict(to)}, highlight=["VNM"], z_from=7, z_mid=22, z_to=58,
+                     focus={"lon": 108.6, "lat": 15.6})
+            for k in ("bg_img", "stamp", "flags", "tag", "y"):
+                b.pop(k, None)
+            print(f"Thêm bản đồ vệ tinh vào cảnh {i + 1}")
+            break
+    return s
+
+
 def apply_theme(n):
     """Đặt mẫu edit 1..5 (màu, font, nền, chuyển cảnh, lớp phủ, nhạc)."""
     global THEME
@@ -2612,7 +2635,8 @@ def prepare(story, work, images, use_tts=True):
 
 def build(story, work, images, out_path, use_tts=True, workers=2, ai_keys=()):
     ensure_fonts()
-    apply_theme(story.get("edit_template") or os.getenv("EDIT_TEMPLATE") or 1)
+    apply_theme(1)   # chỉ dùng kiểu edit gốc "Tình Báo" (bản đồ vệ tinh)
+    story = ensure_map_intro(story)
     import datetime as _dt
     OV.update(channel=story.get("channel_name") or "Tài chính Việt", series=story.get("series") or "",
               date=(_dt.datetime.utcnow() + _dt.timedelta(hours=7)).strftime("%d.%m.%Y"))
