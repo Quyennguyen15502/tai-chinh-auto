@@ -49,7 +49,7 @@ def col(name):
 
 
 # ------------------------------------------------------------------ font
-FONT_FILES = {"black": "Mont-BlackItalic.ttf", "xbi": "Mont-XBoldItalic.ttf",
+FONT_FILES = {"black": "Mont-Black.ttf", "xbi": "Mont-XBoldItalic.ttf",
               "semi_i": "Mont-SemiItalic.ttf", "xb": "Mont-XBold.ttf", "semi": "Mont-Semi.ttf"}
 _GF = "https://github.com/google/fonts/raw/main/ofl/montserrat/"
 
@@ -106,7 +106,7 @@ def _ensure_montserrat():
         if not p.exists():
             fetch(_GF + name, p)
         src["i" if "Italic" in name else "r"] = p
-    for key, w, f in [("i", 900, "black"), ("i", 800, "xbi"), ("i", 600, "semi_i"),
+    for key, w, f in [("r", 900, "black"), ("i", 800, "xbi"), ("i", 600, "semi_i"),
                       ("r", 800, "xb"), ("r", 600, "semi")]:
         instantiateVariableFont(TTFont(src[key]), {"wght": w}).save(FONT_DIR / FONT_FILES[f])
 
@@ -1537,6 +1537,8 @@ def expand(spec):
 
 def _expand(spec):
     kind = spec.get("kind")
+    if kind == "board":
+        return {**spec, "bg": {"type": "grid"}, "elements": []}
     if not kind or spec.get("elements"):
         return spec
     s = {k: v for k, v in spec.items()}
@@ -1773,6 +1775,9 @@ def norm(s):
 
 class Beat:
     def __init__(self, i, spec, words, speech, images, work, ai_keys=(), tr_out=0.0):
+        self.kind = spec.get("kind")
+        self.board = None
+        self.bnodes = []
         spec = expand(spec)
         self.i, self.spec, self.words, self.images, self.work = i, spec, words, images, work
         self.ai_keys = set(ai_keys)
@@ -1836,6 +1841,8 @@ class Beat:
         return x, y, z
 
     def frame(self, t):
+        if self.board is not None:
+            return self.board.frame(self.start + t, self)
         cam = self.camera(t)
         f = self.bg.render(t, self.dur, cam)
         for el in self.els:
@@ -1846,6 +1853,8 @@ class Beat:
         out = []
         for el in self.els:
             out += el.sfx()
+        for n in self.bnodes:
+            out.append((n["t"] - self.start, "pop"))
         return out
 
 
@@ -1957,7 +1966,7 @@ def write_wav(path, x):
 
 
 # ------------------------------------------------------------------ chuyển cảnh (2 cảnh chồng lên nhau)
-TR = {"whip": 0.5, "whip_up": 0.5, "zoom": 0.6, "flash": 0.45, "fade": 0.5, "none": 0.0}
+TR = {"whip": 0.5, "whip_up": 0.5, "zoom": 0.6, "flash": 0.45, "fade": 0.5, "none": 0.0, "board": 0.0}
 
 
 def smooth(x):
@@ -2409,7 +2418,7 @@ def draw_captions(f, b, t, style):
             return
 
 
-OV = {"channel": "TÀI CHÍNH VIỆT", "series": "", "date": ""}
+OV = {"channel": "QUYỀN XÂY DÒNG TIỀN", "series": "", "date": ""}
 
 
 def post(f, beats, i, T, total):
@@ -2418,7 +2427,7 @@ def post(f, beats, i, T, total):
         f = cv2.LUT(f, _lut())
     ov = th.get("overlay")
     if not ov:
-        return f
+        return cv2.addWeighted(f, 1.0, _grain(int(T * FPS)), 0.07, -0.07 * 128)
     b = beats[i]
     n = len(beats)
     prog = clamp(T / max(total, 1))
@@ -2540,16 +2549,488 @@ def make_thumbnail(story, images, out, ai_keys=()):
     return out
 
 
+
+# ================================================================== BẢNG SƠ ĐỒ (kiểu "Tình Báo Thị Trường")
+# Các beat kind="board" liền nhau dùng chung 1 tấm bảng lớn: camera lướt từ ô này sang ô khác,
+# ô cũ vẫn nằm lại, nối bằng mũi tên; beat "overview" lùi ra thấy toàn sơ đồ (+ làm mờ, đặt câu hỏi lớn).
+BOARD_BG = (27, 27, 28)
+BOARD_GRID = (44, 44, 46)
+ICON_MAP = {}
+_ICON = {"font": None}
+ICON_ALIAS = {
+    "money": "banknote", "cash": "banknote", "tien": "banknote", "dollar": "circle-dollar-sign",
+    "chart": "chart-line", "growth": "trending-up", "up": "trending-up", "down": "trending-down",
+    "bank": "landmark", "government": "landmark", "law": "scale", "home": "house", "house": "house",
+    "company": "building-2", "factory": "factory", "ship": "ship", "port": "anchor", "car": "car",
+    "phone": "smartphone", "oil": "fuel", "gold": "gem", "warning": "triangle-alert", "risk": "triangle-alert",
+    "chain": "link", "broken": "unlink", "people": "users", "person": "user", "user": "user",
+    "shop": "store", "store": "store", "food": "utensils", "rice": "wheat", "farm": "tractor",
+    "plane": "plane", "truck": "truck", "electric": "zap", "energy": "zap", "fire": "flame",
+    "globe": "globe", "world": "globe", "tax": "receipt", "document": "file-text", "contract": "file-signature",
+    "time": "clock", "lock": "lock", "shield": "shield", "target": "target", "rocket": "rocket",
+    "chip": "cpu", "pig": "piggy-bank", "saving": "piggy-bank", "wallet": "wallet", "card": "credit-card",
+    "percent": "percent", "box": "package", "speed": "gauge", "school": "graduation-cap", "health": "heart-pulse",
+}
+
+
+def load_icons():
+    """Bộ icon nét mảnh Lucide (dạng font) — tải 1 lần, lỗi thì bỏ icon."""
+    if _ICON["font"] is not None:
+        return
+    _ICON["font"] = False
+    d = HERE / "assets" / "lucide"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        ttf, css = d / "lucide.ttf", d / "lucide.css"
+        for base in ("https://cdn.jsdelivr.net/npm/lucide-static@0.469.0/font/",
+                     "https://cdn.jsdelivr.net/npm/lucide-static/font/",
+                     "https://unpkg.com/lucide-static/font/"):
+            try:
+                if not ttf.exists():
+                    fetch(base + "lucide.ttf", ttf, tries=2)
+                if not css.exists():
+                    fetch(base + "lucide.css", css, tries=2)
+                break
+            except Exception as e:
+                print("  icon:", e)
+        txt = css.read_text(errors="ignore")
+        for m in re.finditer(r'\.icon-([a-z0-9-]+):+before\s*\{\s*content:\s*["\']\\([0-9a-fA-F]+)["\']', txt):
+            ICON_MAP[m.group(1)] = chr(int(m.group(2), 16))
+        if ICON_MAP:
+            _ICON["font"] = str(ttf)
+        print("Icon Lucide:", len(ICON_MAP))
+    except Exception as e:
+        print("Không tải được icon:", e)
+
+
+def icon_sprite(name, size=96, color="lime"):
+    load_icons()
+    if not _ICON["font"] or not name:
+        return None
+    name = str(name).strip().lower().replace(" ", "-").replace("_", "-")
+    ch = ICON_MAP.get(name) or ICON_MAP.get(ICON_ALIAS.get(name, "")) or ICON_MAP.get(name.rstrip("s"))
+    if not ch:
+        return None
+    ss = 2
+    f = ImageFont.truetype(_ICON["font"], size * ss)
+    img = Image.new("RGBA", (int(size * ss * 1.3), int(size * ss * 1.3)), (0, 0, 0, 0))
+    ImageDraw.Draw(img).text((img.width / 2, img.height / 2), ch, font=f, fill=col(color) + (255,), anchor="mm")
+    bb = img.getbbox()
+    if not bb:
+        return None
+    img = img.crop(bb).resize((max(1, (bb[2] - bb[0]) // ss), max(1, (bb[3] - bb[1]) // ss)), Image.LANCZOS)
+    return img
+
+
+def _glow_frame(w, h, r, color, width=5, fill=(17, 17, 18, 242)):
+    pad = 26
+    img = Image.new("RGBA", (w + pad * 2, h + pad * 2), (0, 0, 0, 0))
+    glow = rounded(w, h, r, outline=col(color) + (150,), width=width + 6).filter(ImageFilter.GaussianBlur(10))
+    img.alpha_composite(glow, (pad, pad))
+    img.alpha_composite(rounded(w, h, r, fill=fill, outline=col(color) + (255,), width=width), (pad, pad))
+    return img, pad
+
+
+def _stack(parts, gap=10):
+    """Xếp các ảnh PIL theo chiều dọc, căn giữa."""
+    parts = [p for p in parts if p is not None]
+    w = max(p.width for p in parts)
+    h = sum(p.height for p in parts) + gap * (len(parts) - 1)
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    y = 0
+    for p in parts:
+        img.alpha_composite(p, ((w - p.width) // 2, y))
+        y += p.height + gap
+    return img
+
+
+def _txt_img(text, size, kind, color, max_w, shadow=False, upper=False):
+    if not text:
+        return None
+    return Image.fromarray(text_sprite(str(text), size=size, kind=kind, color=color, max_w=max_w,
+                                       shadow=shadow, upper=upper).a)
+
+
+def _gray_photo(path, w, h, radius=18, border=6, gray=True):
+    img = Image.open(path).convert("RGB")
+    s = max(w / img.width, h / img.height)
+    img = img.resize((math.ceil(img.width * s), math.ceil(img.height * s)), Image.LANCZOS)
+    l, t = (img.width - w) // 2, max(0, (img.height - h) // 4)
+    img = img.crop((l, t, l + w, t + h))
+    if gray:
+        g = np.array(img.convert("L"), dtype=np.float32)
+        g = np.clip((g - 128) * 1.18 + 128, 0, 255).astype(np.uint8)
+        img = Image.fromarray(g).convert("RGB")
+    out = rounded(w + border * 2, h + border * 2, radius + border, fill=(255, 255, 255, 255))
+    mask = rounded(w, h, radius, fill=(255, 255, 255, 255)).split()[3]
+    out.paste(img, (border, border), mask)
+    return out
+
+
+def node_sprite(n, images):
+    """Một ô trên bảng → Sprite. n: {'type','label','caption','sub','color','icon','img','value',...}"""
+    t = n.get("type", "box")
+    color = n.get("color", "lime")
+    if color not in C:
+        color = "lime"
+    label = str(n.get("label", "") or "")
+    img_path = images.get(n.get("img")) if n.get("img") else None
+    if t == "text":
+        return text_sprite(label, size=int(n.get("size", 96)), kind="black", color="white", max_w=960, upper=True)
+    if t == "number":
+        val = n.get("value", label)
+        v = num(val)
+        if v is not None:
+            dec = int(n.get("dec", 0 if float(v).is_integer() else 1))
+            s = f"{v:,.{dec}f}".replace(",", "#").replace(".", ",").replace("#", ".")
+        else:
+            s = str(val)
+        big = _txt_img(f"{n.get('prefix', '')}{s}{n.get('suffix', '')}", 180, "black", color, 1100, shadow=True)
+        cap = _txt_img(n.get("caption"), 42, "semi_i", "white", 860)
+        sub = _txt_img(n.get("sub"), 54, "xb", "white", 900, upper=True)
+        return Sprite(pil_to_np(_stack([cap, big, sub], gap=0)))
+    if t == "bar":
+        a = num(n.get("a")) or 30.0
+        b = num(n.get("b")) or max(0.0, 100 - a)
+        tot = max(a + b, 1e-6)
+        bw, bh = 820, 62
+        bar = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+        wa = int(bw * a / tot)
+        bar.alpha_composite(rounded(bw, bh, bh // 2, fill=col("lime") + (255,)))
+        left = rounded(max(bh, wa), bh, bh // 2, fill=col("blue") + (255,))
+        bar.alpha_composite(left)
+        la = _stack([_txt_img(f"{a:g}%", 86, "black", "blue", 380), _txt_img(n.get("a_label"), 34, "semi_i", "white", 360)], 0)
+        lb = _stack([_txt_img(f"{b:g}%", 86, "black", "lime", 380), _txt_img(n.get("b_label"), 34, "semi_i", "white", 360)], 0)
+        row = Image.new("RGBA", (bw, max(la.height, lb.height)), (0, 0, 0, 0))
+        row.alpha_composite(la, (int(min(max(wa / 2 - la.width / 2, 0), bw / 2 - la.width)), 0))
+        row.alpha_composite(lb, (int(max(min(wa + (bw - wa) / 2 - lb.width / 2, bw - lb.width), bw / 2)), 0))
+        inner = _stack([_txt_img(label, 48, "black", "white", 800, upper=True), bar, row], 20)
+        fr, pad = _glow_frame(inner.width + 70, inner.height + 60, 24, "white", 4)
+        fr.alpha_composite(inner, (pad + 35, pad + 30))
+        return Sprite(pil_to_np(fr))
+    if t == "person":
+        name = _txt_img(label, 58, "black", "white" if color == "lime" else color, 640)
+        cap = _txt_img(n.get("caption"), 38, "semi_i", "white", 640)
+        if img_path and Path(img_path).exists():
+            pic = _gray_photo(img_path, 380, 430, gray=n.get("gray", True))
+        else:
+            pic = Image.fromarray(person_sprite(190, "white" if color == "lime" else color).a)
+        tag = None
+        if n.get("sub"):
+            st = _txt_img(n["sub"], 36, "xb", "black", 600)
+            tag = rounded(st.width + 24, st.height + 4, 6, fill=col(color) + (255,))
+            tag.alpha_composite(st, (12, 2))
+        return Sprite(pil_to_np(_stack([pic, cap, name, tag], gap=4)))
+    if t == "photo":
+        if not (img_path and Path(img_path).exists()):
+            n = dict(n, type="box")
+            return node_sprite(n, images)
+        pic = _gray_photo(img_path, int(n.get("w", 760)), int(n.get("h", 500)), radius=6, border=9,
+                          gray=n.get("gray", False))
+        cap = _txt_img(label, 50, "black", color, 820)
+        sub = _txt_img(n.get("caption"), 38, "semi_i", "white", 820)
+        return Sprite(pil_to_np(_stack([pic, cap, sub], gap=6)))
+    # box (mặc định): icon + chú thích nghiêng + nhãn đậm + dòng phụ
+    lab_color = color if color != "white" else "lime"
+    icon = icon_sprite(n.get("icon"), 116, lab_color)
+    cap = _txt_img(n.get("caption"), 38, "semi_i", "white", 720)
+    size = int(n.get("size", 74))
+    lab = _txt_img(label, size, "black", lab_color, 740, upper=n.get("upper", True))
+    while lab is not None and lab.height > size * 2.6 and size > 46:
+        size -= 6
+        lab = _txt_img(label, size, "black", lab_color, 740, upper=n.get("upper", True))
+    sub = _txt_img(n.get("sub"), 34, "xb", n.get("sub_color", "red" if color != "red" else "white"), 720,
+                   upper=True)
+    inner = _stack([icon, cap, lab, sub], gap=4)
+    bw = max(inner.width + 84, 470)
+    bh = inner.height + 64
+    fr, pad = _glow_frame(bw, bh, 26, color if color != "white" else "white", 5)
+    fr.alpha_composite(inner, (pad + (bw - inner.width) // 2, pad + 32))
+    return Sprite(pil_to_np(fr))
+
+
+DIRS = {"down": (0, 1), "up": (0, -1), "right": (1, 0), "left": (-1, 0)}
+
+
+class Board:
+    GAP = 170
+
+    def __init__(self, beats, images):
+        self.beats = beats
+        self.nodes, self.byid = [], {}
+        last = None
+        for b in beats:
+            specs = [x for x in (b.spec.get("nodes") or []) if isinstance(x, dict)]
+            b.bnodes = []
+            n_sp = max(1, len(specs))
+            for k, ns in enumerate(specs):
+                try:
+                    spr = node_sprite(ns, images)
+                except Exception as e:
+                    print(f"  ! ô '{ns.get('label')}' lỗi ({e}); dùng ô chữ")
+                    spr = node_sprite({"type": "box", "label": ns.get("label") or "…"}, images)
+                fr = ns.get("from", "prev")
+                parent = last if fr in (None, "", "prev") else self.byid.get(str(fr), last)
+                if fr == "root":
+                    parent = None
+                auto = 0.06 + 0.8 * k / n_sp
+                t = b.start + b.when(ns.get("cue") or {"auto": auto}, auto)
+                node = {"spec": ns, "spr": spr, "w": spr.a.shape[1] - 40, "h": spr.a.shape[0] - 40,
+                        "parent": parent, "dir": ns.get("dir", "down") if ns.get("dir") in DIRS else "down",
+                        "beat": b, "t": t, "type": ns.get("type", "box"),
+                        "line": "red" if (ns.get("line") == "red" or ns.get("color") == "red") else "white"}
+                self.nodes.append(node)
+                b.bnodes.append(node)
+                if ns.get("id"):
+                    self.byid[str(ns["id"])] = node
+                last = node
+            self._place(b.bnodes)
+        self._camera_keys()
+
+    # ---------- bố cục
+    def _overlap(self, node, x, y):
+        for o in self.nodes:
+            if o is node or "x" not in o:
+                continue
+            if abs(o["x"] - x) < (o["w"] + node["w"]) / 2 + 50 and abs(o["y"] - y) < (o["h"] + node["h"]) / 2 + 50:
+                return True
+        return False
+
+    def _place(self, group):
+        groups = {}
+        for nd in group:
+            groups.setdefault((id(nd["parent"]), nd["dir"]), []).append(nd)
+        for (_, d), sibs in groups.items():
+            p = sibs[0]["parent"]
+            dx, dy = DIRS[d]
+            if p is None:
+                placed = [o for o in self.nodes if "x" in o]
+                if placed:
+                    x0 = max(o["x"] + o["w"] / 2 for o in placed) + self.GAP * 2
+                    y0 = min(o["y"] - o["h"] / 2 for o in placed)
+                    base = (x0 + sibs[0]["w"] / 2, y0 + sibs[0]["h"] / 2)
+                else:
+                    base = (0.0, 0.0)
+                dx, dy = 0, 1
+                px, py, ph, pw = base[0], base[1] - sibs[0]["h"] / 2 - self.GAP, 0, 0
+            else:
+                px, py, pw, ph = p["x"], p["y"], p["w"], p["h"]
+            if dy:
+                total = sum(s["w"] for s in sibs) + 70 * (len(sibs) - 1)
+                cx = px - total / 2
+                mh = max(s["h"] for s in sibs)
+                y = py + dy * (ph / 2 + self.GAP + mh / 2)
+                for s in sibs:
+                    s["x"], s["y"] = cx + s["w"] / 2, y
+                    cx += s["w"] + 70
+            else:
+                total = sum(s["h"] for s in sibs) + 60 * (len(sibs) - 1)
+                cy = py - total / 2
+                mw = max(s["w"] for s in sibs)
+                x = px + dx * (pw / 2 + self.GAP + mw / 2)
+                for s in sibs:
+                    s["x"], s["y"] = x, cy + s["h"] / 2
+                    cy += s["h"] + 60
+            for _ in range(30):           # đẩy ra xa đến khi hết chồng lên ô cũ
+                if not any(self._overlap(s, s["x"], s["y"]) for s in sibs):
+                    break
+                for s in sibs:
+                    if dx:
+                        s["x"] += dx * 120
+                    else:
+                        s["y"] += (dy or 1) * 120
+            for s in sibs:
+                s["pts"] = self._edge(s) if s["parent"] is not None else None
+
+    def _edge(self, n):
+        p = n["parent"]
+        d = n["dir"]
+        if d in ("down", "up"):
+            sgn = 1 if d == "down" else -1
+            a = (p["x"], p["y"] + sgn * p["h"] / 2)
+            b = (n["x"], n["y"] - sgn * n["h"] / 2)
+            if abs(a[0] - b[0]) < 8:
+                return [a, (a[0], b[1])]
+            my = (a[1] + b[1]) / 2
+            return [a, (a[0], my), (b[0], my), b]
+        sgn = 1 if d == "right" else -1
+        a = (p["x"] + sgn * p["w"] / 2, p["y"])
+        b = (n["x"] - sgn * n["w"] / 2, n["y"])
+        if abs(a[1] - b[1]) < 8:
+            return [a, (b[0], a[1])]
+        mx = (a[0] + b[0]) / 2
+        return [a, (mx, a[1]), (mx, b[1]), b]
+
+    # ---------- camera
+    @staticmethod
+    def _bbox(nodes):
+        x0 = min(n["x"] - n["w"] / 2 for n in nodes)
+        x1 = max(n["x"] + n["w"] / 2 for n in nodes)
+        y0 = min(n["y"] - n["h"] / 2 for n in nodes)
+        y1 = max(n["y"] + n["h"] / 2 for n in nodes)
+        return x0, y0, x1, y1
+
+    def _fit(self, nodes, fw, fh, zmax):
+        x0, y0, x1, y1 = self._bbox(nodes)
+        z = min(W * fw / max(x1 - x0, 1), H * fh / max(y1 - y0, 1), zmax)
+        return (x0 + x1) / 2, (y0 + y1) / 2, max(0.18, z)
+
+    def _camera_keys(self):
+        self.keys = []
+        seen = []
+        for b in self.beats:
+            seen += b.bnodes
+            if not seen:
+                continue
+            if b.spec.get("overview") or not b.bnodes:
+                cx, cy, z = self._fit(seen, 0.88, 0.62, 0.95)
+            else:
+                foc = list(b.bnodes)
+                if len(foc) == 1 and foc[0]["parent"] is not None:
+                    foc.append(foc[0]["parent"])
+                cx, cy, z = self._fit(foc, 0.9, 0.56, 1.08)
+                if len(b.bnodes) == 1:
+                    n = b.bnodes[0]
+                    cx, cy = lerp(cx, n["x"], 0.55), lerp(cy, n["y"], 0.55)
+            self.keys.append((b.start - 0.1, cx, cy, z, b))
+
+    def camera(self, T):
+        idx = 0
+        for i, k in enumerate(self.keys):
+            if k[0] <= T:
+                idx = i
+        cur = self.keys[idx]
+        cx, cy, z = cur[1], cur[2], cur[3]
+        if idx > 0 and T < cur[0] + 0.85:
+            pa = self.keys[idx - 1]
+            k = e_io((T - cur[0]) / 0.85)
+            zl = math.exp(lerp(math.log(pa[3]), math.log(cur[3]), k))      # zoom theo log cho mượt
+            dist = math.hypot(cur[1] - pa[1], cur[2] - pa[2])
+            zl *= 1 - 0.18 * math.sin(math.pi * k) * min(1, dist / 900)  # đi xa thì hơi lùi ra giữa chừng
+            cx, cy, z = lerp(pa[1], cur[1], k), lerp(pa[2], cur[2], k), zl
+        z *= 1 + 0.025 * clamp((T - cur[0]) / 6)
+        return cx, cy, z
+
+    # ---------- vẽ
+    def frame(self, T, beat):
+        cx, cy, z = self.camera(T)
+        f = np.empty((H, W, 3), np.uint8)
+        f[:] = BOARD_BG
+        oy = H * 0.47
+
+        def S(x, y):
+            return W / 2 + (x - cx) * z, oy + (y - cy) * z
+        sp = 110 * z
+        while sp < 28:
+            sp *= 2
+        x = (W / 2 - cx * z) % sp
+        while x < W:
+            cv2.line(f, (int(x), 0), (int(x), H), BOARD_GRID, 1)
+            x += sp
+        y = (oy - cy * z) % sp
+        while y < H:
+            cv2.line(f, (0, int(y)), (W, int(y)), BOARD_GRID, 1)
+            y += sp
+        th = max(2, int(round(5 * z)))
+        for n in self.nodes:                       # mũi tên nối
+            if not n["pts"]:
+                continue
+            p = clamp((T - (n["t"] - 0.45)) / 0.42)
+            if p <= 0:
+                continue
+            pts = [S(*q) for q in n["pts"]]
+            segs = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:])]
+            tot = sum(segs) or 1
+            left = tot * e_out(p)
+            colr = C["red"] if n["line"] == "red" else (235, 235, 235)
+            out = [pts[0]]
+            for (a, b), L in zip(zip(pts, pts[1:]), segs):
+                if left <= 0:
+                    break
+                r = min(1, left / max(L, 1e-6))
+                out.append((lerp(a[0], b[0], r), lerp(a[1], b[1], r)))
+                left -= L
+            arr = np.array([[int(px), int(py)] for px, py in out], np.int32)
+            cv2.polylines(f, [arr], False, colr, th, cv2.LINE_AA)
+            if p >= 0.98 and len(out) >= 2:
+                (ax, ay), (bx, by) = out[-2], out[-1]
+                ang = math.atan2(by - ay, bx - ax)
+                L = 18 * z + 6
+                tri = np.array([[bx, by], [bx - L * math.cos(ang - 0.45), by - L * math.sin(ang - 0.45)],
+                                [bx - L * math.cos(ang + 0.45), by - L * math.sin(ang + 0.45)]], np.int32)
+                cv2.fillPoly(f, [tri], colr, cv2.LINE_AA)
+        for n in self.nodes:                       # các ô
+            k = T - n["t"]
+            if k < 0:
+                continue
+            sx, sy = S(n["x"], n["y"])
+            hw, hh = n["spr"].a.shape[1] * z / 2, n["spr"].a.shape[0] * z / 2
+            if sx + hw < 0 or sx - hw > W or sy + hh < 0 or sy - hh > H:
+                continue
+            pop = 0.82 + 0.18 * e_back(k / 0.38) if k < 0.38 else 1.0
+            alpha = clamp(k / 0.16)
+            s = z * pop
+            rgba = n["spr"].a
+            if n["type"] == "text" and n["spr"].lines and k < 1.2:
+                rgba = n["spr"].revealed(min(1.0, k * 32 / max(n["spr"].n, 1)))
+                alpha = 1.0
+                s = z
+            key = round(s, 3)
+            if n.get("_ck") == key and rgba is n["spr"].a:
+                img = n["_ci"]
+            else:
+                img = cv2.resize(rgba, (max(1, int(rgba.shape[1] * s)), max(1, int(rgba.shape[0] * s))),
+                                 interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
+                if rgba is n["spr"].a:
+                    n["_ck"], n["_ci"] = key, img
+            blit(f, img, sx, sy, 1.0, alpha)
+        f = cv2.multiply(f, vignette(), scale=1 / 255)
+        ov = beat.spec.get("overlay")
+        if ov:                                     # làm mờ bảng + câu hỏi lớn
+            t0 = beat.start + beat.when(beat.spec.get("overlay_cue") or {"auto": 0.08}, 0.08)
+            k = clamp((T - t0) / 0.45)
+            if k > 0:
+                sm = cv2.resize(f, (W // 6, H // 6), interpolation=cv2.INTER_AREA)
+                sm = cv2.resize(cv2.GaussianBlur(sm, (0, 0), 2.2 * k + 0.1), (W, H), interpolation=cv2.INTER_LINEAR)
+                f = cv2.addWeighted(f, 1 - k, sm, k * 0.72, 0)
+                if not hasattr(beat, "_ovspr"):
+                    beat._ovspr = text_sprite(ov, size=92, kind="black", color="white", max_w=900, upper=True)
+                spr = beat._ovspr
+                p = clamp((T - t0 - 0.15) * 30 / max(spr.n, 1))
+                blit(f, spr.revealed(p), W / 2, H * 0.44, 1.0, 1.0)
+        return f
+
+
 # ------------------------------------------------------------------ dựng
 def make_beats(story, infos, images, ai_keys, work):
     beats, t = [], 0.0
-    specs = story["beats"]
+    specs = [dict(b) for b in story["beats"]]
+    for i in range(1, len(specs)):          # các beat bảng liền nhau: camera lướt liên tục, không chuyển cảnh
+        if specs[i].get("kind") == "board" and specs[i - 1].get("kind") == "board":
+            specs[i]["enter"] = "board"
     for i, sp in enumerate(specs):
         nxt = specs[i + 1].get("enter", "whip") if i + 1 < len(specs) else "none"
         b = Beat(i, sp, infos[i]["words"], infos[i]["speech"], images, work, ai_keys, TR.get(nxt, 0.5))
         b.start = t
         t += b.dur
         beats.append(b)
+    i = 0
+    while i < len(beats):                   # gom chuỗi beat bảng -> 1 tấm bảng chung
+        if beats[i].kind == "board":
+            j = i
+            while j + 1 < len(beats) and beats[j + 1].kind == "board":
+                j += 1
+            try:
+                bd = Board(beats[i:j + 1], images)
+                for b in beats[i:j + 1]:
+                    b.board = bd
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                print("  ! bảng sơ đồ lỗi:", e)
+            i = j + 1
+        else:
+            i += 1
     return beats, t
 
 
@@ -2660,7 +3141,7 @@ def build(story, work, images, out_path, use_tts=True, workers=2, ai_keys=()):
     apply_theme(1)   # chỉ dùng kiểu edit gốc "Tình Báo" (bản đồ vệ tinh)
     story = ensure_map_intro(story)
     import datetime as _dt
-    OV.update(channel=story.get("channel_name") or "Tài chính Việt", series=story.get("series") or "",
+    OV.update(channel=story.get("channel_name") or "Quyền Xây Dòng Tiền", series=story.get("series") or "",
               date=(_dt.datetime.utcnow() + _dt.timedelta(hours=7)).strftime("%d.%m.%Y"))
     story = theme_story(story)
     story["_ov"] = dict(OV)
@@ -2703,6 +3184,8 @@ def build(story, work, images, out_path, use_tts=True, workers=2, ai_keys=()):
         if b.i > 0 and b.enter in ("whip", "whip_up", "zoom", "fade", "push", "push_up", "wipe", "spin", "slices",
                                     "iris", "burn"):
             put(fx, "whoosh", b.start - 0.28, 0.4 if b.enter in ("fade", "burn") else 0.9)
+        if b.enter == "board":
+            put(fx, "swish", b.start - 0.12, 1.4)
         if b.enter == "glitch":
             put(fx, "swish", b.start - 0.15, 1.6)
             put(fx, "alert", b.start - 0.05, 0.35)
