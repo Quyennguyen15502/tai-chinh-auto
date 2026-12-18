@@ -58,7 +58,12 @@ jobs:
       - name: Cài thư viện Python
         run: pip install -r renderer/requirements.txt
 
-      - name: Bộ nhớ đệm font, bản đồ, ảnh vệ tinh, icon
+      - name: Cài trình duyệt chụp báo
+        timeout-minutes: 8
+        continue-on-error: true
+        run: python -m playwright install --with-deps chromium
+
+      - name: Bộ nhớ đệm font, bản đồ, ảnh vệ tinh
         uses: actions/cache@v4
         with:
           path: |
@@ -66,7 +71,8 @@ jobs:
             renderer/assets/lucide
             renderer/assets/ne_50m_countries.geojson
             renderer/assets/bluemarble.jpg
-          key: motion-assets-v2
+            ~/.u2net
+          key: motion-assets-v3
 
       - name: Render & upload
         run: python renderer/render.py
