@@ -1069,7 +1069,7 @@ def build_satellite(story):
             if p:
                 lons.append(lon360(p["lon"]))
                 lats.append(p["lat"])
-    lon0, lon1 = max(-29.0, min(lons) - 45), min(329.0, max(lons) + 45)
+    lon0, lon1 = -29.0, 329.0                  # phủ toàn cầu: góc nhìn xa + máy quay nghiêng không lộ mép
     lat0, lat1 = -70.0, 84.0                   # đủ cao để khung dọc không lộ mép ảnh khi lùi xa
     d = sat_dir()
     meta_p = d / "meta.json"
@@ -1751,7 +1751,16 @@ def _expand(spec):
     if kind == "map":
         fr, to = spec["from"], spec["to"]
         fx, tx = lon360(fr["lon"]), lon360(to["lon"])
-        focus = spec.get("focus") or {"lon": to["lon"] + 2.2, "lat": to["lat"] - 4.5}
+        in_vn = lambda p_: 101.5 <= lon360(p_["lon"]) <= 110.5 and 8.0 <= p_["lat"] <= 24.0
+        domestic = (in_vn(fr) and in_vn(to)) or list(spec.get("highlight") or []) == ["VNM"]
+        if domestic:                               # tin trong nước: luôn gói trọn dải đất Việt Nam
+            spec = {**spec, "highlight": ["VNM"]}
+            spec.setdefault("z_from", 6)
+            spec.setdefault("z_mid", 13)
+            spec.setdefault("z_to", 50)
+            focus = spec.get("focus") or {"lon": 107.6, "lat": 15.2}
+        else:
+            focus = spec.get("focus") or {"lon": to["lon"] + 2.2, "lat": to["lat"] - 4.5}
         mid = {"lon": (fx + tx) / 2, "lat": max(fr["lat"], to["lat"]) + 4}
         r_at = spec.get("route_cue") or {"auto": 0.3}
         has_cl = bool(spec.get("clusters"))
