@@ -1733,8 +1733,28 @@ def expand(spec):
                         "title": " ".join(words[:8]).upper()})
 
 
+def _pflags(lst):
+    """Cờ chỉ có ý nghĩa khi so sánh/đối đầu >= 2 quốc gia khác nhau; cờ đơn lẻ (trang trí) thì bỏ."""
+    lst = [str(x).lower() for x in (lst or []) if x]
+    return lst if len(set(lst)) >= 2 else []
+
+
+def _clean_flags(spec):
+    spec = dict(spec)
+    spec["flags"] = _pflags(spec.get("flags"))
+    if isinstance(spec.get("center"), dict):
+        spec["center"] = {**spec["center"], "flags": _pflags(spec["center"].get("flags"))}
+    if isinstance(spec.get("people"), list):
+        fl = [p.get("flag") for p in spec["people"] if isinstance(p, dict)]
+        if len(set(f for f in fl if f)) < 2:
+            spec["people"] = [{k: v for k, v in p.items() if k != "flag"} if isinstance(p, dict) else p
+                              for p in spec["people"]]
+    return spec
+
+
 def _expand(spec):
     kind = spec.get("kind")
+    spec = _clean_flags(spec)
     if kind == "board":
         return {**spec, "bg": {"type": "grid"}, "elements": []}
     if not kind or spec.get("elements"):
