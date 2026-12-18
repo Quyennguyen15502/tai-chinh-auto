@@ -435,6 +435,13 @@ def build_video(job, work):
         print("Mẫu video: tinh_bao (motion)")
         images, ai_keys = motion.collect_images(script, work, gen=ai_image if AI_API_KEY else None,
                                                 pexels=stock_image if (PEXELS_KEY or PIXABAY_KEY) else None)
+        try:                                   # tư liệu thật: chụp báo gốc + cắt nền ảnh người
+            import evidence
+            evidence.news_shots(script, work)
+            for k, v in evidence.cutouts(script, images, work).items():
+                images[k + "__cut"] = v
+        except Exception as e:
+            print("Bỏ qua tư liệu thật:", e)
         out = motion.build(script, work, images, work / "final.mp4", use_tts=True, workers=2, ai_keys=ai_keys)
         try:
             motion.make_thumbnail(script, images, work / "thumb.jpg", ai_keys)

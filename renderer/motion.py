@@ -1599,20 +1599,88 @@ def news_layers(source, date, headline, w=900, note=""):
             [[v / ss for v in b] for b in boxes])
 
 
+def shot_layers(path, hl, w=920, source="", date=""):
+    """Ảnh chụp bài báo thật -> (thẻ RGBA, ảnh gốc đã thu nhỏ, các ô cần tô)."""
+    img = Image.open(path).convert("RGB")
+    s = w / img.width
+    img = img.resize((w, int(img.height * s)), Image.LANCZOS)
+    if img.height > 1150:
+        img = img.crop((0, 0, w, 1150))
+    bar_h = 64
+    border = 10
+    cw, ch = w + border * 2, img.height + bar_h + border * 2
+    card = Image.new("RGBA", (cw + 80, ch + 90), (0, 0, 0, 0))
+    ox, oy = 40, 30
+    sh = rounded(cw, ch, 16, fill=(0, 0, 0, 190)).filter(ImageFilter.GaussianBlur(18))
+    card.alpha_composite(sh, (ox, oy + 18))
+    card.alpha_composite(rounded(cw, ch, 16, fill=(255, 255, 255, 255)), (ox, oy))
+    d = ImageDraw.Draw(card)
+    d.rectangle((ox + border, oy + border, ox + cw - border, oy + border + bar_h - 8), fill=(17, 17, 18, 255))
+    fs = font("xb", 30)
+    txt = (source or "").upper()
+    d.text((ox + border + 22, oy + border + 14), txt, font=fs, fill=C["lime"] + (255,))
+    if date:
+        tw = d.textlength(txt + "  ", font=fs)
+        d.text((ox + border + 22 + tw, oy + border + 14), "•  " + date, font=fs, fill=(170, 170, 170, 255))
+    py = oy + border + bar_h
+    card.paste(img, (ox + border, py))
+    boxes = []
+    for x, y, bw, bh in hl or []:
+        x0, y0 = ox + border + x * s, py + y * s
+        if y0 > py + img.height:
+            continue
+        boxes.append([x0 - 4, y0 + bh * s * 0.12, x0 + bw * s + 4, y0 + bh * s * 0.96])
+    return pil_to_np(card), boxes
+
+
 class News(El):
     def __init__(self, spec, beat):
         super().__init__(spec, beat)
+        self.shot = None
+        if spec.get("shot") and Path(spec["shot"]).exists():
+            try:
+                self.shot, self.boxes = shot_layers(spec["shot"], spec.get("shot_hl"), int(spec.get("w", 900)) + 20,
+                                                    spec.get("source", ""), spec.get("date", ""))
+                self.rot = float(spec.get("rot", 0)) * 0.6
+                self.done = None
+                return
+            except Exception as e:
+                print("  ! ảnh báo lỗi:", e)
         self.card, self.text, self.boxes = news_layers(spec.get("source", ""), spec.get("date", ""), spec["headline"],
                                                       int(spec.get("w", 900)), spec.get("note", ""))
         self.rot = float(spec.get("rot", 0))
         self.done = None
 
     def sfx(self):
-        return [(self.t0, "paper")]
+        return [(self.t0, "paper"), (self.t0 + 0.45 * self.beat_dur(), "marker")] if self.shot is not None else [(self.t0, "paper")]
+
+    def beat_dur(self):
+        return 1.0
 
     def compose(self, p):
         if p >= 1 and self.done is not None:
             return self.done
+        if self.shot is not None:            # bút dạ quang kiểu multiply lên ảnh báo thật
+            a = self.shot.copy()
+            tot = sum(max(1, b[2] - b[0]) for b in self.boxes) or 1
+            left = tot * p
+            for x0, y0, x1, y1 in self.boxes:
+                L = min(left, x1 - x0)
+                left -= L
+                if L <= 1:
+                    break
+                ya, yb, xa, xb = int(y0), int(y1), int(x0), int(x0 + L)
+                roi = a[ya:yb, xa:xb, :3]
+                hl = np.empty_like(roi)
+                hl[:] = (190, 255, 60)
+                a[ya:yb, xa:xb, :3] = cv2.multiply(roi, hl, scale=1 / 255)
+            if self.rot:
+                h, w = a.shape[:2]
+                M = cv2.getRotationMatrix2D((w / 2, h / 2), self.rot, 1)
+                a = cv2.warpAffine(a, M, (w, h), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0, 0))
+            if p >= 1:
+                self.done = a
+            return a
         a = self.card.copy()
         for x0, y0, x1, y1 in self.boxes:
             xe = x0 + (x1 - x0) * p
@@ -1838,7 +1906,10 @@ def _expand(spec):
 
     elif kind == "news":
         s["bg"] = _bg(spec)
-        cards = spec.get("cards", [])[:3]
+        cards = [c for c in spec.get("cards", []) if isinstance(c, dict)][:3]
+        shots = [c for c in cards if c.get("shot")]
+        if shots:                                   # có ảnh chụp báo thật -> chỉ đặt 1 tấm lớn
+            cards = shots[:1]
         n = len(cards)
         if title:
             T(title, 360, spec.get("size", 64), out="end")
@@ -1846,8 +1917,10 @@ def _expand(spec):
         step = 400 if n == 2 else 330
         for i, c in enumerate(cards):
             E.append({"type": "news", "source": c.get("source", ""), "date": c.get("date", ""),
-                      "headline": c["headline"], "note": c.get("note", ""), "x": 540 + (25 if i % 2 else -20),
-                      "y": y0 + i * step, "rot": (-2.2 if i % 2 == 0 else 1.8), **_cue(c, i, n, 0.05, 0.6)})
+                      "shot": c.get("shot"), "shot_hl": c.get("shot_hl"),
+                      "headline": c.get("headline", ""), "note": c.get("note", ""), "x": 540 + (25 if i % 2 else -20),
+                      "y": y0 + i * step, "rot": (-2.2 if i % 2 == 0 else 1.8),
+                      **({"at": {"auto": 0.02}, "_auto": 0.02} if n == 1 and not c.get("cue") else _cue(c, i, n, 0.05, 0.6))})
 
     elif kind == "flow":
         s["bg"] = _bg(spec)
@@ -2113,6 +2186,13 @@ def synth(kind):
         t = np.arange(n) / sr
         noise = rng.standard_normal(n)
         return 0.18 * (noise - np.convolve(noise, np.ones(3) / 3, "same")) * np.sin(np.pi * t / 0.25) ** 2
+    if kind == "marker":
+        n = int(0.55 * sr)
+        t = np.arange(n) / sr
+        noise = rng.standard_normal(n)
+        band = noise - np.convolve(noise, np.ones(3) / 3, "same")
+        am = 0.6 + 0.4 * np.sin(2 * np.pi * 9 * t) ** 2
+        return 0.28 * band * am * np.minimum(1, t * 40) * np.exp(-np.maximum(0, t - 0.4) * 25)
     if kind == "pop":
         n = int(0.09 * sr)
         t = np.arange(n) / sr
@@ -2888,6 +2968,38 @@ def _txt_img(text, size, kind, color, max_w, shadow=False, upper=False):
                                        shadow=shadow, upper=upper).a)
 
 
+def _sticker(path, h, gray=True, stroke=10):
+    """Người đã cắt nền -> sticker viền trắng + bóng đổ (kiểu tư liệu báo chí)."""
+    im = Image.open(path).convert("RGBA")
+    s = h / im.height
+    im = im.resize((max(1, int(im.width * s)), h), Image.LANCZOS)
+    if im.width > h * 1.25:
+        l = (im.width - int(h * 1.25)) // 2
+        im = im.crop((l, 0, l + int(h * 1.25), h))
+    if gray:
+        rgb = np.array(im.convert("RGB").convert("L"), dtype=np.float32)
+        rgb = np.clip((rgb - 128) * 1.22 + 128, 0, 255).astype(np.uint8)
+        g = Image.fromarray(rgb).convert("RGBA")
+        g.putalpha(im.split()[3])
+        im = g
+    pad = stroke + 30
+    W2, H2 = im.width + pad * 2, im.height + pad * 2
+    a = np.zeros((H2, W2), np.uint8)
+    a[pad:pad + im.height, pad:pad + im.width] = np.array(im.split()[3])
+    a = np.where(a > 110, 255, 0).astype(np.uint8)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (stroke * 2 + 1, stroke * 2 + 1))
+    out_a = cv2.GaussianBlur(cv2.dilate(a, k), (0, 0), 1.0)
+    shadow = cv2.GaussianBlur(np.roll(np.roll(out_a, 14, 0), 8, 1), (0, 0), 12)
+    canvas = np.zeros((H2, W2, 4), np.uint8)
+    canvas[..., 3] = (shadow * 0.75).astype(np.uint8)
+    img = Image.fromarray(canvas)
+    white = Image.new("RGBA", (W2, H2), (255, 255, 255, 255))
+    white.putalpha(Image.fromarray(out_a))
+    img.alpha_composite(white)
+    img.alpha_composite(im, (pad, pad))
+    return img
+
+
 def _gray_photo(path, w, h, radius=18, border=6, gray=True):
     img = Image.open(path).convert("RGB")
     s = max(w / img.width, h / img.height)
@@ -2915,10 +3027,11 @@ def node_sprite(n, images):
     if t == "text":
         return text_sprite(label, size=int(n.get("size", 96)), kind="black", color="white", max_w=960, upper=True)
     if t == "number":
-        val = n.get("value", label)
+        val = n.get("_cur", n.get("value", label))
         v = num(val)
         if v is not None:
-            dec = int(n.get("dec", 0 if float(v).is_integer() else 1))
+            v0 = num(n.get("value", label))
+            dec = int(n.get("dec", 0 if v0 is None or float(v0).is_integer() else 1))
             s = f"{v:,.{dec}f}".replace(",", "#").replace(".", ",").replace("#", ".")
         else:
             s = str(val)
@@ -2948,7 +3061,10 @@ def node_sprite(n, images):
     if t == "person":
         name = _txt_img(label, 58, "black", "white" if color == "lime" else color, 640)
         cap = _txt_img(n.get("caption"), 38, "semi_i", "white", 640)
-        if img_path and Path(img_path).exists():
+        cut = images.get(str(n.get("img")) + "__cut") if n.get("img") else None
+        if cut and Path(cut).exists():
+            pic = _sticker(cut, 470, gray=n.get("gray", True))
+        elif img_path and Path(img_path).exists():
             pic = _gray_photo(img_path, 380, 430, gray=n.get("gray", True))
         else:
             pic = Image.fromarray(person_sprite(190, "white" if color == "lime" else color).a)
@@ -3016,6 +3132,8 @@ class Board:
                         "parent": parent, "dir": ns.get("dir", "down") if ns.get("dir") in DIRS else "down",
                         "beat": b, "t": t, "type": ns.get("type", "box"),
                         "line": "red" if (ns.get("line") == "red" or ns.get("color") == "red") else "white"}
+                if node["type"] == "number" and num(ns.get("value", ns.get("label"))) not in (None, 0):
+                    node["count"] = num(ns.get("value", ns.get("label")))
                 self.nodes.append(node)
                 b.bnodes.append(node)
                 if ns.get("id"):
@@ -3163,6 +3281,28 @@ class Board:
         z *= 1 + 0.025 * clamp((T - cur[0]) / 6)
         return cx, cy, z
 
+    def _motion_blur(self, f, T, cx, cy, z):
+        """Nhòe chuyển động khi camera lia / zoom nhanh (lực quán tính như After Effects)."""
+        px, py, pz = self.camera(T - 1 / FPS)
+        dx, dy = (cx - px) * z, (cy - py) * z
+        sp = math.hypot(dx, dy)
+        dz = abs(math.log(max(z, 1e-6) / max(pz, 1e-6)))
+        if sp > 7:
+            L = int(min(45, sp * 0.45)) // 2 * 2 + 1
+            ker = np.zeros((L, L), np.float32)
+            ang = math.atan2(dy, dx)
+            c = L // 2
+            cv2.line(ker, (int(c - c * math.cos(ang)), int(c - c * math.sin(ang))),
+                     (int(c + c * math.cos(ang)), int(c + c * math.sin(ang))), 1.0, 1)
+            ker /= max(ker.sum(), 1e-6)
+            sm = cv2.resize(f, (W // 2, H // 2), interpolation=cv2.INTER_AREA)
+            sm = cv2.resize(cv2.filter2D(sm, -1, ker), (W, H), interpolation=cv2.INTER_LINEAR)
+            w = clamp((sp - 7) / 25)
+            f = cv2.addWeighted(f, 1 - w, sm, w, 0)
+        if dz > 0.012:
+            f = zoom_blur(f, clamp(dz * 9))
+        return f
+
     # ---------- vẽ
     def frame(self, T, beat):
         cx, cy, z = self.camera(T)
@@ -3223,6 +3363,14 @@ class Board:
             alpha = clamp(k / 0.16)
             s = z * pop
             rgba = n["spr"].a
+            if n.get("count") and k < 1.15:          # số nhảy tăng dần
+                v = n["count"] * e_out(k / 1.15)
+                if float(n["count"]).is_integer() and abs(n["count"]) >= 10:
+                    v = round(v)
+                try:
+                    rgba = node_sprite(dict(n["spec"], _cur=v), {}).a
+                except Exception:
+                    rgba = n["spr"].a
             if n["type"] == "text" and n["spr"].lines and k < 1.2:
                 rgba = n["spr"].revealed(min(1.0, k * 32 / max(n["spr"].n, 1)))
                 alpha = 1.0
@@ -3236,6 +3384,7 @@ class Board:
                 if rgba is n["spr"].a:
                     n["_ck"], n["_ci"] = key, img
             blit(f, img, sx, sy, 1.0, alpha)
+        f = self._motion_blur(f, T, cx, cy, z)
         f = cv2.multiply(f, vignette(), scale=1 / 255)
         ov = beat.spec.get("overlay")
         if ov:                                     # làm mờ bảng + câu hỏi lớn
@@ -3260,6 +3409,9 @@ def make_beats(story, infos, images, ai_keys, work):
     for i in range(1, len(specs)):          # các beat bảng liền nhau: camera lướt liên tục, không chuyển cảnh
         if specs[i].get("kind") == "board" and specs[i - 1].get("kind") == "board":
             specs[i]["enter"] = "board"
+    for i, sp in enumerate(specs):                # mở chương mới -> cháy phim ánh cam
+        if i > 0 and sp.get("chapter") and sp.get("enter") != "board":
+            sp["enter"] = "burn"
     for i, sp in enumerate(specs):
         nxt = specs[i + 1].get("enter", "whip") if i + 1 < len(specs) else "none"
         b = Beat(i, sp, infos[i]["words"], infos[i]["speech"], images, work, ai_keys, TR.get(nxt, 0.5))
