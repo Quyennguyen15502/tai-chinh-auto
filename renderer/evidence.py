@@ -42,9 +42,26 @@ JS_FIND = """() => {
 }"""
 
 
+HOSTS = {"vnexpress.net": "VnExpress", "cafef.vn": "CafeF", "vietnamnet.vn": "VietNamNet", "tuoitre.vn": "Tuổi Trẻ",
+         "thanhnien.vn": "Thanh Niên", "vneconomy.vn": "VnEconomy", "cafebiz.vn": "CafeBiz", "vietstock.vn": "Vietstock",
+         "dantri.com.vn": "Dân trí", "znews.vn": "Znews", "nld.com.vn": "Người Lao Động", "baochinhphu.vn": "Báo Chính phủ",
+         "vtv.vn": "VTV", "laodong.vn": "Lao Động", "tienphong.vn": "Tiền Phong", "vietnambiz.vn": "VietnamBiz",
+         "tinnhanhchungkhoan.vn": "Tin nhanh Chứng khoán", "reuters.com": "Reuters", "bloomberg.com": "Bloomberg"}
+
+
+def source_name(url):
+    from urllib.parse import urlparse
+    h = urlparse(url).hostname or ""
+    h = h[4:] if h.startswith("www.") else h
+    return HOSTS.get(h, h)
+
+
 def news_shots(script, work):
     cards = [c for b in script.get("beats", []) if b.get("kind") == "news"
              for c in b.get("cards", []) if isinstance(c, dict) and str(c.get("url", "")).startswith("http")]
+    for c in cards:
+        if not str(c.get("source") or "").strip():
+            c["source"] = source_name(c["url"])
     if not cards:
         return 0
     try:

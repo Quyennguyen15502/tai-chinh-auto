@@ -565,7 +565,7 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as e:
-        print("LỖI:", e)
+        import traceback; traceback.print_exc(); print("LỖI:", e)
         try:
             set_status(status="failed", error=str(e)[:1500])
         except Exception as e2:

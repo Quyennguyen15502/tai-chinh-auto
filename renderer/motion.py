@@ -180,6 +180,15 @@ class Sprite:
         return out
 
 
+def ival(v, d=0):
+    """Số nguyên an toàn: None / '' / '12px' -> mặc định."""
+    x = num(v) if not isinstance(v, (int, float)) else v
+    try:
+        return int(x) if x is not None else int(d)
+    except Exception:
+        return int(d)
+
+
 def pil_to_np(img):
     return np.ascontiguousarray(np.array(img.convert("RGBA")))
 
@@ -587,7 +596,7 @@ class Box(El):
         super().__init__(spec, beat)
         self.spr = box_sprite(spec.get("label", ""), spec.get("caption", ""), spec.get("color", "lime"),
                               spec.get("w"), spec.get("size", 60), label_color=spec.get("label_color"))
-        self.flags = [flag_sprite(k, int(spec.get("flag_w", 110))) for k in spec.get("flags", [])]
+        self.flags = [flag_sprite(k, ival(spec.get("flag_w"), 110)) for k in spec.get("flags", [])]
 
     def draw(self, f, t, cam):
         lf = self.life(t)
@@ -611,7 +620,7 @@ class Box(El):
 class Flag(El):
     def __init__(self, spec, beat):
         super().__init__(spec, beat)
-        self.spr = flag_sprite(spec.get("kind", "vn"), int(spec.get("w", 220)))
+        self.spr = flag_sprite(spec.get("kind", "vn"), ival(spec.get("w"), 220))
 
     def draw(self, f, t, cam):
         lf = self.life(t)
@@ -630,12 +639,12 @@ class Photo(El):
         if not path or not Path(path).exists():
             path = beat.work / f"ph_{spec.get('img')}.png"
             placeholder_image(path, spec.get("img", "?"), hash(spec.get("img")) % 99)
-        self.spr = photo_sprite(path, int(spec.get("w", 600)), int(spec.get("h", 420)),
+        self.spr = photo_sprite(path, ival(spec.get("w"), 600), ival(spec.get("h"), 420),
                                 spec.get("caption", ""), spec.get("cap_color", "lime"))
         if spec.get("img") in getattr(beat, "ai_keys", ()):  # minh bạch: ảnh do AI tạo
             lab = text_sprite("Ảnh minh họa AI", size=22, kind="semi", shadow=False)
             im = Image.fromarray(self.spr.a)
-            bx, by = 30 + 10, 20 + 10 + int(spec.get("h", 420)) - lab.a.shape[0] - 6
+            bx, by = 30 + 10, 20 + 10 + ival(spec.get("h"), 420) - lab.a.shape[0] - 6
             im.alpha_composite(rounded(lab.a.shape[1] + 4, lab.a.shape[0] - 14, 6, fill=(0, 0, 0, 150)), (bx - 2, by + 7))
             im.alpha_composite(Image.fromarray(lab.a), (bx, by))
             self.spr = Sprite(pil_to_np(im))
@@ -678,7 +687,7 @@ class Number(El):
         pin, pout = lf
         s = self.s
         v = (num(s["value"]) or 0.0) * e_out(pin / float(s.get("count", 0.9)))
-        txt = f"{s.get('prefix', '')}{fmt_num(v, int(s.get('dec', 0)))}{s.get('suffix', '')}"
+        txt = f"{s.get('prefix', '')}{fmt_num(v, ival(s.get('dec'), 0))}{s.get('suffix', '')}"
         if txt not in self.cache:
             self.cache[txt] = text_sprite(txt, size=s.get("size", 220), kind="black", color=s.get("color", "lime"))
         spr = self.cache[txt]
@@ -790,7 +799,7 @@ class Bars(El):
             cv2.rectangle(ov, (int(x0), int(y0)), (int(x1), int(y1)), c, -1, cv2.LINE_AA)
             if ov is not f:
                 cv2.addWeighted(ov, al, f, 1 - al, 0, f)
-            txt = fmt_num(v, int(s.get("dec", 1))).rstrip("0").rstrip(",") + s.get("unit", "%")
+            txt = fmt_num(v, ival(s.get("dec"), 1)).rstrip("0").rstrip(",") + s.get("unit", "%")
             if txt not in self.cache:
                 self.cache[txt] = text_sprite(txt, size=s.get("value_size", 70), kind="black", color=it.get("color", "lime"))
             vs = self.cache[txt]
@@ -804,7 +813,7 @@ class Bars(El):
 class People(El):
     def __init__(self, spec, beat):
         super().__init__(spec, beat)
-        sz = int(spec.get("size", 70))
+        sz = ival(spec.get("size"), 70)
         self.white = person_sprite(sz, spec.get("color", "white"))
         self.red = person_sprite(sz, spec.get("alt_color", "red"))
         self.alt_t = beat.when(spec["alt_at"]) if "alt_at" in spec else None
@@ -821,10 +830,10 @@ class People(El):
             return
         pin, pout = lf
         s = self.s
-        n, cols = int(s.get("n", 10)), int(s.get("cols", 5))
+        n, cols = ival(s.get("n"), 10), ival(s.get("cols"), 5)
         sp = float(s.get("spacing", 110))
         rows = math.ceil(n / cols)
-        alt_n = int(s.get("alt_n", 0))
+        alt_n = ival(s.get("alt_n"), 0)
         for i in range(n):
             r, c = divmod(i, cols)
             x = self.x + (c - (cols - 1) / 2) * sp
@@ -1393,13 +1402,13 @@ class Cluster(El):
     def __init__(self, spec, beat):
         super().__init__(spec, beat)
         rng = np.random.default_rng(int(abs(spec["lon"] * 100 + spec["lat"] * 10)) % 9999)
-        n = int(spec.get("n", 16))
+        n = ival(spec.get("n"), 16)
         sp = float(spec.get("spread", 0.5))
         self.pts = [(spec["lon"] + rng.normal(0, sp * 0.45), spec["lat"] + rng.normal(0, sp * 0.45)) for _ in range(n)]
         self.delays = sorted(rng.uniform(0, 0.9, n))
         self.color = spec.get("color", "red")
         self.ring = spec.get("ring", True)
-        self.lab = text_sprite(spec["label"], size=int(spec.get("size", 44)), kind="xbi", color="white",
+        self.lab = text_sprite(spec["label"], size=ival(spec.get("size"), 44), kind="xbi", color="white",
                                max_w=600, shadow=True) if spec.get("label") else None
 
     def draw(self, f, t, cam):
@@ -1639,7 +1648,7 @@ class News(El):
         self.shot = None
         if spec.get("shot") and Path(spec["shot"]).exists():
             try:
-                self.shot, self.boxes = shot_layers(spec["shot"], spec.get("shot_hl"), int(spec.get("w", 900)) + 20,
+                self.shot, self.boxes = shot_layers(spec["shot"], spec.get("shot_hl"), ival(spec.get("w"), 900) + 20,
                                                     spec.get("source", ""), spec.get("date", ""))
                 self.rot = float(spec.get("rot", 0)) * 0.6
                 self.done = None
@@ -1647,7 +1656,7 @@ class News(El):
             except Exception as e:
                 print("  ! ảnh báo lỗi:", e)
         self.card, self.text, self.boxes = news_layers(spec.get("source", ""), spec.get("date", ""), spec["headline"],
-                                                      int(spec.get("w", 900)), spec.get("note", ""))
+                                                      ival(spec.get("w"), 900), spec.get("note", ""))
         self.rot = float(spec.get("rot", 0))
         self.done = None
 
@@ -1746,7 +1755,7 @@ def avatar_sprite(path, size, flag=None, ring="lime"):
 class Profile(El):
     def __init__(self, spec, beat):
         super().__init__(spec, beat)
-        size = int(spec.get("size", 360))
+        size = ival(spec.get("size"), 360)
         self.av = avatar_sprite(beat.images.get(spec.get("img")), size, spec.get("flag"), spec.get("ring", "lime"))
         self.name = text_sprite(spec.get("name", ""), size=spec.get("name_size", 50), kind="black",
                                 color=spec.get("name_color", "lime"), max_w=size + 200)
@@ -1837,6 +1846,19 @@ def _expand(spec):
         E.append(e)
 
     if kind == "map":
+        HN, SG = {"name": "Hà Nội", "lon": 105.85, "lat": 21.03}, {"name": "TP.HCM", "lon": 106.70, "lat": 10.78}
+
+        def _pt(v, dflt):
+            if isinstance(v, dict) and num(v.get("lon")) is not None and num(v.get("lat")) is not None:
+                return dict(v, lon=num(v["lon"]), lat=num(v["lat"]))
+            if isinstance(v, (list, tuple)) and len(v) >= 2 and num(v[0]) is not None:
+                return {"name": "", "lon": num(v[0]), "lat": num(v[1])}
+            return dict(dflt)
+        pts = spec.get("points") if isinstance(spec.get("points"), list) else []
+        spec["from"] = _pt(spec.get("from") or (pts[0] if pts else None), HN)
+        spec["to"] = _pt(spec.get("to") or (pts[1] if len(pts) > 1 else None), SG)
+        if not spec.get("highlight"):
+            spec["highlight"] = ["VNM"]
         fr, to = spec["from"], spec["to"]
         fx, tx = lon360(fr["lon"]), lon360(to["lon"])
         in_vn = lambda p_: 101.5 <= lon360(p_["lon"]) <= 110.5 and 8.0 <= p_["lat"] <= 24.0
@@ -3025,13 +3047,13 @@ def node_sprite(n, images):
     label = str(n.get("label", "") or "")
     img_path = images.get(n.get("img")) if n.get("img") else None
     if t == "text":
-        return text_sprite(label, size=int(n.get("size", 96)), kind="black", color="white", max_w=960, upper=True)
+        return text_sprite(label, size=ival(n.get("size"), 96), kind="black", color="white", max_w=960, upper=True)
     if t == "number":
         val = n.get("_cur", n.get("value", label))
         v = num(val)
         if v is not None:
             v0 = num(n.get("value", label))
-            dec = int(n.get("dec", 0 if v0 is None or float(v0).is_integer() else 1))
+            dec = ival(n.get("dec"), 0 if v0 is None or float(v0).is_integer() else 1)
             s = f"{v:,.{dec}f}".replace(",", "#").replace(".", ",").replace("#", ".")
         else:
             s = str(val)
@@ -3078,7 +3100,7 @@ def node_sprite(n, images):
         if not (img_path and Path(img_path).exists()):
             n = dict(n, type="box")
             return node_sprite(n, images)
-        pic = _gray_photo(img_path, int(n.get("w", 760)), int(n.get("h", 500)), radius=6, border=9,
+        pic = _gray_photo(img_path, ival(n.get("w"), 760), ival(n.get("h"), 500), radius=6, border=9,
                           gray=n.get("gray", False))
         cap = _txt_img(label, 50, "black", color, 820)
         sub = _txt_img(n.get("caption"), 38, "semi_i", "white", 820)
@@ -3087,7 +3109,7 @@ def node_sprite(n, images):
     lab_color = color if color != "white" else "lime"
     icon = icon_sprite(n.get("icon"), 116, lab_color)
     cap = _txt_img(n.get("caption"), 38, "semi_i", "white", 720)
-    size = int(n.get("size", 74))
+    size = ival(n.get("size"), 74)
     lab = _txt_img(label, size, "black", lab_color, 740, upper=n.get("upper", True))
     while lab is not None and lab.height > size * 2.6 and size > 46:
         size -= 6
