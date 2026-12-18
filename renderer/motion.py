@@ -1267,7 +1267,9 @@ class MapBG:
                 a = 0.08 * clamp((prog - 0.6) / 0.4)
                 cv2.addWeighted(ov, a, f, 1 - a, 0, f)
             glow = np.zeros((H // 4, W // 4, 3), np.uint8)
-            cv2.polylines(glow, [p // 4 for p in part], prog >= 1, C["lime"], 3, cv2.LINE_AA, shift=2)
+            for (iso, _), pp in zip(hls, part):
+                gc = (200, 200, 200) if iso in self.flagfill else C["lime"]
+                cv2.polylines(glow, [pp // 4], prog >= 1, gc, 3, cv2.LINE_AA, shift=2)
             glow = cv2.resize(cv2.GaussianBlur(glow, (0, 0), 3), (W, H), interpolation=cv2.INTER_LINEAR)
             f = cv2.addWeighted(f, 1.0, glow, 0.9, 0)
             for (iso, _), pp in zip(hls, part):
