@@ -3273,9 +3273,9 @@ class Board:
                     groups.append([n])
             for g in groups:
                 foc = list(g) + ([g[0]["parent"]] if g[0]["parent"] is not None else [])
-                cx, cy, z = self._fit(foc, 0.9, 0.56, 1.08)
-                if len(g) == 1:
-                    cx, cy = lerp(cx, g[0]["x"], 0.6), lerp(cy, g[0]["y"], 0.6)
+                cx, cy, z = self._fit(foc, 0.88, 0.5, 1.3)
+                if z < 0.82:                       # cha ở quá xa: chỉ đóng khung nhóm mới cho to, rõ
+                    cx, cy, z = self._fit(list(g), 0.86, 0.5, 1.3)
                 t = min(n["t"] for n in g) - 0.45
                 if self.keys and t < self.keys[-1][0] + 0.9:
                     t = self.keys[-1][0] + 0.9 if g is not groups[0] else max(t, self.keys[-1][0] + 0.3)

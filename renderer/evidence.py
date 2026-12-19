@@ -44,7 +44,7 @@ JS_FIND = """() => {
 
 HOSTS = {"vnexpress.net": "VnExpress", "cafef.vn": "CafeF", "vietnamnet.vn": "VietNamNet", "tuoitre.vn": "Tuổi Trẻ",
          "thanhnien.vn": "Thanh Niên", "vneconomy.vn": "VnEconomy", "cafebiz.vn": "CafeBiz", "vietstock.vn": "Vietstock",
-         "dantri.com.vn": "Dân trí", "znews.vn": "Znews", "nld.com.vn": "Người Lao Động", "baochinhphu.vn": "Báo Chính phủ",
+         "dantri.com.vn": "Dân trí", "vietnamplus.vn": "VietnamPlus", "vov.vn": "VOV", "sggp.org.vn": "SGGP", "nhandan.vn": "Nhân Dân", "baodautu.vn": "Báo Đầu tư", "znews.vn": "Znews", "nld.com.vn": "Người Lao Động", "baochinhphu.vn": "Báo Chính phủ",
          "vtv.vn": "VTV", "laodong.vn": "Lao Động", "tienphong.vn": "Tiền Phong", "vietnambiz.vn": "VietnamBiz",
          "tinnhanhchungkhoan.vn": "Tin nhanh Chứng khoán", "reuters.com": "Reuters", "bloomberg.com": "Bloomberg"}
 
@@ -118,7 +118,7 @@ def cutouts(script, images, work):
     try:
         from rembg import new_session, remove
         from PIL import Image
-        sess = new_session("silueta")
+        sess = new_session("u2net_human_seg")
     except Exception as e:
         print("Không cắt nền được (rembg):", e)
         return {}
@@ -133,8 +133,10 @@ def cutouts(script, images, work):
                 continue
             cut = cut.crop(bb)
             a = cut.split()[3]
-            if sum(1 for v in a.getdata() if v > 128) < 0.08 * cut.width * cut.height:
-                continue                      # cắt hỏng (gần như trống) -> bỏ
+            cover = sum(1 for v in a.getdata() if v > 128) / max(1, cut.width * cut.height)
+            if cover < 0.3 or cut.height < 0.4 * src.height or cut.height < 0.8 * cut.width:
+                print(f"  bỏ ảnh cắt kém {k}: phủ {cover:.2f}, {cut.width}x{cut.height}")
+                continue                      # cắt hỏng (mảnh vụn, không ra dáng người) -> dùng ảnh thường
             p = Path(work) / f"cut_{k}.png"
             cut.save(p)
             res[k] = str(p)
