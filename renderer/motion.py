@@ -2008,18 +2008,20 @@ def _expand(spec):
     elif kind == "compare":
         s["bg"] = _bg(spec)
         L, R = spec["left"], spec["right"]
+        if title:
+            T(title, 470, spec.get("size", 66), out="end")
         lc, rc = {"at": 0.1}, _cue(R, 1, 2, 0.05, 0.5)   # ô trái hiện ngay khi vào cảnh, tránh khung trống
-        E.append({"type": "box", "caption": L.get("caption", ""), "label": L["label"], "x": 290, "y": 560, "w": 400,
-                  "size": 110, "color": L.get("color", "lime"), **lc})
-        E.append({"type": "title", "text": "VS", "y": 575, "size": 56, "color": "gray", "anim": "pop", **lc, "dt": 0.4})
+        E.append({"type": "box", "caption": L.get("caption", ""), "label": L["label"], "x": 282, "y": 820, "w": 450,
+                  "size": 124, "color": L.get("color", "lime"), **lc})
+        E.append({"type": "title", "text": "VS", "y": 835, "size": 64, "color": "gray", "anim": "pop", **lc, "dt": 0.4})
         if L.get("note"):
-            E.append({"type": "title", "text": L["note"], "font": "xbi", "color": L.get("color", "lime"), "x": 290,
-                      "y": 820, "size": 46, "max_w": 420, "anim": "rise", **lc, "dt": 0.6})
-        E.append({"type": "box", "caption": R.get("caption", ""), "label": R["label"], "x": 790, "y": 560, "w": 400,
-                  "size": 110, "color": R.get("color", "red"), **rc})
+            E.append({"type": "title", "text": L["note"], "font": "xbi", "color": L.get("color", "lime"), "x": 282,
+                      "y": 1110, "size": 52, "max_w": 460, "anim": "rise", **lc, "dt": 0.6})
+        E.append({"type": "box", "caption": R.get("caption", ""), "label": R["label"], "x": 798, "y": 820, "w": 450,
+                  "size": 124, "color": R.get("color", "red"), **rc})
         if R.get("note"):
-            E.append({"type": "title", "text": R["note"], "font": "xbi", "color": R.get("color", "red"), "x": 790,
-                      "y": 820, "size": 46, "max_w": 420, "anim": "rise", **rc, "dt": 0.6})
+            E.append({"type": "title", "text": R["note"], "font": "xbi", "color": R.get("color", "red"), "x": 798,
+                      "y": 1110, "size": 52, "max_w": 460, "anim": "rise", **rc, "dt": 0.6})
         if spec.get("people"):
             pp = spec["people"]
             E.append({"type": "people", "n": pp.get("n", 10), "cols": 5, "x": 540, "y": 1280, "size": 92,
