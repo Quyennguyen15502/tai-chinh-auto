@@ -868,7 +868,7 @@ class Stamp(El):
         pin, pout = lf
         sx, sy, z = self.screen(cam)
         k = e_out(pin / 0.18)
-        blit(f, self.spr.a, sx, sy, z * self.scale * (1.8 - 0.8 * k), clamp(pin / 0.1) * (1 - pout), spr=self.spr)
+        blit(f, self.spr.a, sx, sy, z * self.scale * (2.5 - 1.5 * k), clamp(pin / 0.1) * (1 - pout), spr=self.spr)
 
 
 class Tag(El):
@@ -1128,6 +1128,102 @@ def build_satellite(story):
     return True
 
 
+def tile_url():
+    """Nguồn ảnh vệ tinh độ phân giải cao (tới mức phố). Mapbox cần MAPBOX_TOKEN; hoặc MAP_TILE_URL tuỳ chọn."""
+    tok = os.getenv("MAPBOX_TOKEN", "").strip()
+    if tok:
+        return ("https://api.mapbox.com/styles/v1/mapbox/satellite-v9/tiles/256/{z}/{x}/{y}?access_token=" + tok,
+                "© Mapbox © Maxar")
+    u = os.getenv("MAP_TILE_URL", "").strip()
+    return (u, os.getenv("MAP_TILE_CREDIT", "")) if u else (None, "")
+
+
+DIVE_LAYERS = ((9, 8), (12, 10), (14, 12))       # (mức zoom, số ô mỗi chiều)
+
+
+def _grade_sat(img):
+    gray = cv2.cvtColor(cv2.cvtColor(img, cv2.COLOR_RGB2GRAY), cv2.COLOR_GRAY2RGB)
+    img = cv2.addWeighted(img, 0.7, gray, 0.3, 0)
+    img = cv2.convertScaleAbs(img, alpha=0.62, beta=-6)
+    return cv2.add(img, np.full_like(img, (0, 4, 10)))
+
+
+def fetch_detail(story):
+    """Tải ảnh vệ tinh nét cao quanh điểm 'lặn' của mỗi cảnh bản đồ (kiểu Google Earth bổ nhào xuống phố)."""
+    url, credit = tile_url()
+    meta_p = sat_dir() / "meta.json"
+    if meta_p.exists():                      # xoá lớp nét cao của lần chạy trước
+        m0 = json.loads(meta_p.read_text())
+        if m0.get("details"):
+            m0["details"] = []
+            meta_p.write_text(json.dumps(m0))
+            _SAT.clear()
+    if not url:
+        return False
+    import requests
+    from concurrent.futures import ThreadPoolExecutor
+    d = sat_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    details = []
+    for bi, b in enumerate(story["beats"]):
+        if b.get("kind") != "map" or b.get("dive") is False:
+            continue
+        p = b.get("dive") if isinstance(b.get("dive"), dict) else None
+        p = p or b.get("to") or {"lon": 106.70, "lat": 10.78}
+        lon, lat = num(p.get("lon")), num(p.get("lat"))
+        if lon is None or lat is None:
+            continue
+        ok_layers = 0
+        for Z, n in DIVE_LAYERS:
+            N = 2 ** Z
+            gx = (lon + 180.0) / 360.0 * N
+            gy = (1 - math.log(math.tan(math.radians(lat)) + 1 / math.cos(math.radians(lat))) / math.pi) / 2 * N
+            tx0, ty0 = int(gx - n / 2), int(gy - n / 2)
+            mos = np.full((n * 256, n * 256, 3), 40, np.uint8)
+
+            def get(ij):
+                i, j = ij
+                u = url.replace("{z}", str(Z)).replace("{x}", str((tx0 + i) % N)).replace("{y}", str(ty0 + j))
+                for _ in range(3):
+                    try:
+                        r = requests.get(u, timeout=20, headers={"User-Agent": "tai-chinh-auto"})
+                        if r.ok and len(r.content) > 500:
+                            a = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
+                            if a is not None:
+                                return i, j, cv2.cvtColor(cv2.resize(a, (256, 256)), cv2.COLOR_BGR2RGB)
+                    except Exception:
+                        pass
+                return i, j, None
+            got = 0
+            with ThreadPoolExecutor(max_workers=12) as ex:
+                for i, j, a in ex.map(get, [(i, j) for i in range(n) for j in range(n)]):
+                    if a is not None:
+                        mos[j * 256:(j + 1) * 256, i * 256:(i + 1) * 256] = a
+                        got += 1
+            if got < n * n * 0.8:
+                print(f"  ảnh vệ tinh nét cao Z{Z}: chỉ tải được {got}/{n * n} ô, bỏ")
+                continue
+            mos = _grade_sat(mos)
+            R = N * 256 / 360.0                    # điểm ảnh / độ
+            fn = f"D{bi}_{Z}"
+            lv = mos
+            for k in range(3):
+                np.save(d / f"{fn}_{k}.npy", lv)
+                lv = cv2.resize(lv, (lv.shape[1] // 2, lv.shape[0] // 2), interpolation=cv2.INTER_AREA)
+            details.append({"file": fn, "lon0": tx0 * 360.0 / N - 180.0, "my0": (ty0 - N / 2) * 360.0 / N,
+                            "R": R, "w": n * 256, "h": n * 256})
+            ok_layers += 1
+        if ok_layers >= 2:
+            b["_dive"] = {"lon": lon, "lat": lat, "name": p.get("name", "")}
+    meta_p = d / "meta.json"
+    m = json.loads(meta_p.read_text()) if meta_p.exists() else {}
+    m["details"], m["credit"] = details, credit
+    meta_p.write_text(json.dumps(m))
+    _SAT.clear()
+    print(f"Ảnh vệ tinh nét cao: {len(details)} lớp")
+    return bool(details)
+
+
 def load_satellite():
     if "levels" in _SAT:
         return _SAT
@@ -1138,6 +1234,14 @@ def load_satellite():
     m = json.loads((d / "meta.json").read_text())
     _SAT.update(m)
     _SAT["levels"] = [np.load(d / f"L{lv}.npy", mmap_mode="r") for lv in range(SAT_LEVELS)]
+    dets = []
+    for dt_ in m.get("details", []):
+        try:
+            dt_ = dict(dt_, lv=[np.load(d / f"{dt_['file']}_{k}.npy", mmap_mode="r") for k in range(3)])
+            dets.append(dt_)
+        except Exception:
+            pass
+    _SAT["details"] = sorted(dets, key=lambda q: q["R"])
     return _SAT
 
 
@@ -1200,7 +1304,7 @@ class MapBG:
     def satellite(self, cx, cy, z, t=0.0):
         S = self.sat
         lv = 0
-        while lv + 1 < SAT_LEVELS and z / (S["R"] / 2 ** (lv + 1)) >= 0.8:
+        while lv + 1 < SAT_LEVELS and z / (S["R"] / 2 ** (lv + 1)) <= 1.0:   # mức nhỏ nhất vẫn đủ nét
             lv += 1
         img = S["levels"][lv]
         R = S["R"] / 2 ** lv
@@ -1218,8 +1322,40 @@ class MapBG:
         M0 = np.array([[s, 0, (x0 - pcx) * s], [0, s, (y0 - pcy) * s], [0, 0, 1]], np.float64)
         R = np.array([[c, -sn, W / 2], [sn, c, H / 2], [0, 0, 1]], np.float64)
         M = (R @ M0)[:2].astype(np.float32)
-        return cv2.warpAffine(roi, M, (W, H), flags=cv2.INTER_LINEAR,
-                              borderMode=cv2.BORDER_CONSTANT, borderValue=OCEAN)
+        f = cv2.warpAffine(roi, M, (W, H), flags=cv2.INTER_LINEAR,
+                           borderMode=cv2.BORDER_CONSTANT, borderValue=OCEAN)
+        self.detail_on = False
+        for dt_ in S.get("details") or []:           # phủ dần các lớp nét cao khi camera lao xuống phố
+            if dt_["R"] <= S["R"] * 1.5 or z * dt_["w"] / dt_["R"] < W * 0.35:
+                continue
+            k = 0
+            while k < 2 and z / (dt_["R"] / 2 ** (k + 1)) <= 1.0:
+                k += 1
+            img2 = dt_["lv"][k]
+            Rd = dt_["R"] / 2 ** k
+            sd = z / Rd
+            px, py = (cx - dt_["lon0"]) * Rd, (cy - dt_["my0"]) * Rd
+            if px < -hw * sd or py < -hh * sd or px > img2.shape[1] + hw * sd or py > img2.shape[0] + hh * sd:
+                continue
+            Md = (R @ np.array([[sd, 0, -px * sd], [0, sd, -py * sd], [0, 0, 1]], np.float64))[:2].astype(np.float32)
+            lay = cv2.warpAffine(np.ascontiguousarray(img2), Md, (W, H), flags=cv2.INTER_LINEAR,
+                                 borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+            if not hasattr(self, "_dmask"):
+                self._dmask = {}
+            key = (dt_["file"], k)
+            if key not in self._dmask:
+                h2, w2 = img2.shape[:2]
+                mk = np.zeros((h2, w2), np.uint8)
+                e = max(8, w2 // 14)
+                mk[e:h2 - e, e:w2 - e] = 255
+                self._dmask[key] = cv2.GaussianBlur(mk, (0, 0), e / 2.5)
+            al = cv2.warpAffine(self._dmask[key], Md, (W, H), flags=cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            fade = clamp((z * dt_["w"] / dt_["R"] / W - 0.35) / 0.5)      # hiện dần khi lớp đủ lớn trên màn hình
+            a3 = (al.astype(np.float32) * (fade / 255.0))[..., None]
+            f = (f * (1 - a3) + lay * a3).astype(np.uint8)
+            self.detail_on = self.detail_on or fade > 0.3
+        return f
 
     def render(self, t, dur, _cam):
         cx, cy, z = self.cam(t)
@@ -1237,7 +1373,8 @@ class MapBG:
         y0, y1 = cy - rr, cy + rr
         c_, s_ = self._rot(t)
         land, hls = [], []
-        for iso, pts, (bx0, by0, bx1, by1) in self.polys:
+        polys = self.polys if z < 700 else []        # xuống tới mức phố: bỏ đường biên thô
+        for iso, pts, (bx0, by0, bx1, by1) in polys:
             if bx1 < x0 or bx0 > x1 or by1 < y0 or by0 > y1:
                 continue
             if (bx1 - bx0) * z < 1.5 and (by1 - by0) * z < 1.5:
@@ -1285,6 +1422,9 @@ class MapBG:
                 colr = (245, 245, 245) if iso in self.flagfill else C["lime"]
                 cv2.polylines(f, [pp], prog >= 1, colr, 3 if z > 20 else 2, cv2.LINE_AA, shift=2)
         f = np.clip(f.astype(np.int16) + self.grain[..., None], 0, 255).astype(np.uint8)
+        if getattr(self, "detail_on", False) and self.sat.get("credit"):
+            cv2.putText(f, self.sat["credit"], (24, H - 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 200, 200), 1,
+                        cv2.LINE_AA)
         dt = 1 / 30
         speed = abs(self._lz(t + dt)[2] - self._lz(t - dt)[2]) / (2 * dt)
         f = zoom_blur(f, clamp(speed / 5.0))                           # vệt mờ phóng xạ khi lao nhanh
@@ -1521,7 +1661,7 @@ class Route(El):
             return
         pin, pout = lf
         bg = self.beat.bg
-        if not isinstance(bg, MapBG):
+        if not isinstance(bg, MapBG) or bg.cam(t)[2] > 300:     # đã lặn xuống phố: ẩn đường bay
             return
         p = e_io(pin / float(self.s.get("dur", 1.6)))
         (ax, ay), (bx, by) = [tuple(map(float, merc(lon360(q[0]), q[1]))) for q in (self.s["a"], self.s["b"])]
@@ -1881,6 +2021,14 @@ def _expand(spec):
             {"at": 0, "lon": fr["lon"], "lat": fr["lat"], "z": spec.get("z_from", 9 if fx != tx else 6)},
             {"at": r_at, "_auto": 0.3, "lon": mid["lon"], "lat": mid["lat"], "z": spec.get("z_mid", 5.0), "move": 0.95},
             {"at": t_at, "_auto": 0.55, "lon": focus["lon"], "lat": focus["lat"], "z": spec.get("z_to", 62), "move": 0.8}]}
+        dv = spec.get("_dive")
+        if dv:                                     # bổ nhào xuống phố bằng ảnh vệ tinh nét cao
+            s["bg"]["camera"] += [
+                {"at": {"auto": 0.74}, "_auto": 0.74, "lon": dv["lon"], "lat": dv["lat"], "z": 1300, "move": 0.95},
+                {"at": {"auto": 0.9}, "_auto": 0.9, "lon": dv["lon"], "lat": dv["lat"], "z": 5200, "move": 0.85}]
+            if dv.get("name"):
+                E.append({"type": "maplabel", "text": dv["name"], "lon": dv["lon"], "lat": dv["lat"], "size": 46,
+                          "color": "lime", "dot": True, "min_z": 900, "at": {"auto": 0.8}, "_auto": 0.8})
         for ci, cl in enumerate((spec.get("clusters") or [])[:4]):
             if isinstance(cl, dict) and num(cl.get("lon")) is not None and num(cl.get("lat")) is not None:
                 E.append({"type": "cluster", "lon": num(cl["lon"]), "lat": num(cl["lat"]), "n": int(num(cl.get("n")) or 16),
@@ -1925,6 +2073,36 @@ def _expand(spec):
             E.append({"type": "flag", "kind": b, "x": 780, "y": 1340, "w": 220, "at": 0.45})
             E.append({"type": "arrow", "pts": [[430, 1340], [650, 1340]], "color": "lime", "dash": True,
                       **_cue({"cue": spec.get("arrow_cue")}, 1, 2, 0.4, 0.7)})
+
+    elif kind == "globe":
+        def _gp(v, d):
+            if isinstance(v, dict) and num(v.get("lon")) is not None and num(v.get("lat")) is not None:
+                return dict(v, lon=num(v["lon"]), lat=num(v["lat"]))
+            return dict(d)
+        fr = _gp(spec.get("from"), {"name": "", "lon": -77.0, "lat": 38.9})
+        to = _gp(spec.get("to"), {"name": "Việt Nam", "lon": 105.85, "lat": 21.03})
+        s["bg"] = {"type": "globe", "from": fr, "to": to, "highlight": spec.get("highlight") or [],
+                   "color": spec.get("color", "red")}
+        s["min_dur"] = 3.2
+        if title:
+            T(title, 300, spec.get("size", 74), out="end")
+        if spec.get("sub"):
+            E.append({"type": "title", "text": spec["sub"], "y": 1640, "size": 56, "anim": "rise",
+                      **_cue({"cue": spec.get("sub_cue")}, 1, 2, 0.5, 0.75)})
+
+    elif kind == "split":
+        s["bg"] = {"type": "grid"}
+        E.append({"type": "split", "left": spec.get("left") or {}, "right": spec.get("right") or {}, "at": 0.05})
+
+    elif kind == "dossier":
+        s["bg"] = _bg(spec)
+        E.append({"type": "dossier", "heading": spec.get("heading") or re.sub(r"\[/?\w+\]", "", title or ""),
+                  "head": spec.get("head", "HỒ SƠ " + str(spec.get("tag", "01"))), "items": spec.get("items") or [],
+                  "x": 540, "y": 900, "at": 0.05, "rot": -2.5})
+        if spec.get("stamp"):
+            st = spec["stamp"]
+            E.append({"type": "stamp", "text": st.get("text", "MẬT"), "color": st.get("color", "red"), "x": 740,
+                      "y": 1380, "rot": -12, "size": 96, **_cue(st, 1, 2, 0.6, 0.85)})
 
     elif kind == "news":
         s["bg"] = _bg(spec)
@@ -2107,6 +2285,12 @@ def norm(s):
     return re.sub(r"[^\w%,\.]+", " ", s).strip()
 
 
+def _report(what, beat):
+    import traceback
+    print(f"  ! beat {beat.i + 1} ({beat.kind}) lỗi khi vẽ {what}: bỏ qua phần này")
+    traceback.print_exc()
+
+
 class Beat:
     def __init__(self, i, spec, words, speech, images, work, ai_keys=(), tr_out=0.0):
         self.kind = spec.get("kind")
@@ -2121,7 +2305,9 @@ class Beat:
         self.text = spec["narration"]
         self.enter = spec.get("enter", "whip") if i > 0 else spec.get("enter", "none")
         bgs = spec.get("bg", {"type": "grid"})
-        self.bg = MapBG(bgs, self) if bgs.get("type") == "map" else Background(bgs, images)
+        self.images = images
+        t_ = bgs.get("type")
+        self.bg = MapBG(bgs, self) if t_ == "map" else (GlobeBG(bgs, self) if t_ == "globe" else Background(bgs, images))
         cams = spec.get("camera") or [{"at": 0, "x": W / 2, "y": H / 2, "z": 1}]
         self.cams = sorted([(self.when(c.get("at", 0), c.get("_auto")), float(c.get("x", W / 2)), float(c.get("y", H / 2)),
                              float(c.get("z", 1)), float(c.get("move", 0.6))) for c in cams])
@@ -2175,12 +2361,26 @@ class Beat:
         return x, y, z
 
     def frame(self, t):
+        """Vẽ 1 khung. Phần tử nào lỗi thì in lỗi 1 lần rồi bỏ qua, video vẫn dựng tiếp."""
         if self.board is not None:
-            return self.board.frame(self.start + t, self)
+            try:
+                return self.board.frame(self.start + t, self)
+            except Exception:
+                _report("bảng sơ đồ", self)
+                self.board = None
         cam = self.camera(t)
-        f = self.bg.render(t, self.dur, cam)
-        for el in self.els:
-            el.draw(f, t, cam)
+        try:
+            f = self.bg.render(t, self.dur, cam)
+        except Exception:
+            _report("nền " + type(self.bg).__name__, self)
+            self.bg = Background({"type": "grid"}, self.images)
+            f = self.bg.render(t, self.dur, cam)
+        for el in list(self.els):
+            try:
+                el.draw(f, t, cam)
+            except Exception:
+                _report(type(el).__name__, self)
+                self.els.remove(el)
         return f
 
     def sfx(self):
@@ -3426,10 +3626,372 @@ class Board:
         return f
 
 
+# ================================================================== QUẢ ĐỊA CẦU 3D
+_GLOBE = {}
+
+
+def globe_texture():
+    """Ảnh vệ tinh NASA (equirect) đã chỉnh tối cho quả địa cầu; lưu .npy để tiến trình con đọc chung."""
+    if "tex" in _GLOBE:
+        return _GLOBE["tex"]
+    p = sat_dir() / "globe.npy"
+    if p.exists():
+        _GLOBE["tex"] = np.load(p, mmap_mode="r")
+        return _GLOBE["tex"]
+    tex = None
+    try:
+        if not SAT_SRC.exists():
+            SAT_SRC.parent.mkdir(parents=True, exist_ok=True)
+            fetch(SAT_URL, SAT_SRC, timeout=300)
+        src = cv2.imread(str(SAT_SRC), cv2.IMREAD_COLOR)
+        src = cv2.resize(cv2.cvtColor(src, cv2.COLOR_BGR2RGB), (4096, 2048), interpolation=cv2.INTER_AREA)
+        tex = _grade_sat(src)
+    except Exception as e:
+        print("Quả địa cầu: không có ảnh vệ tinh, dùng màu phẳng:", e)
+        tex = np.full((1024, 2048, 3), (22, 34, 44), np.uint8)
+        polys = load_map()
+        for iso, pts, _ in polys:
+            q = np.empty(pts.shape, np.int32)
+            q[:, 0] = ((pts[:, 0] + 180) % 360) / 360 * 2048 * 4
+            lat = np.degrees(2 * np.arctan(np.exp(np.radians(-pts[:, 1]))) - np.pi / 2)
+            q[:, 1] = (90 - lat) / 180 * 1024 * 4
+            cv2.fillPoly(tex, [q], (52, 60, 66), cv2.LINE_AA, shift=2)
+    sat_dir().mkdir(parents=True, exist_ok=True)
+    np.save(p, tex)
+    _GLOBE["tex"] = np.load(p, mmap_mode="r")
+    return _GLOBE["tex"]
+
+
+def _vec(lon, lat):
+    lo, la = math.radians(lon), math.radians(lat)
+    return np.array([math.cos(la) * math.cos(lo), math.cos(la) * math.sin(lo), math.sin(la)])
+
+
+class GlobeBG:
+    """Quả cầu 2.5D xoay từ điểm A sang B, quỹ đạo cong nét đứt, sóng radar ở điểm đích."""
+
+    def __init__(self, spec, beat):
+        self.s = spec
+        self.dur = max(beat.dur, 1.0)
+        self.beat = beat
+        self.tex = globe_texture()
+        a, b = spec["from"], spec["to"]
+        self.A, self.B = (num(a["lon"]), num(a["lat"])), (num(b["lon"]), num(b["lat"]))
+        self.r = int(spec.get("r", 440))
+        self.cx, self.cy = W // 2, int(spec.get("cy", 1010))
+        self.lat0 = math.radians(clamp((self.A[1] + self.B[1]) / 2, -20, 40))
+        n = self.r * 2 + 1
+        yy, xx = np.mgrid[-self.r:self.r + 1, -self.r:self.r + 1].astype(np.float32)
+        x, y = xx / self.r, -yy / self.r
+        rho = np.sqrt(x * x + y * y)
+        self.mask = (rho <= 1.0)
+        rho_c = np.clip(rho, 1e-6, 1.0)
+        c = np.arcsin(rho_c)
+        sc, cc = np.sin(c), np.cos(c)
+        s0, c0 = math.sin(self.lat0), math.cos(self.lat0)
+        phi = np.arcsin(np.clip(cc * s0 + y * sc * c0 / rho_c, -1, 1))
+        dlam = np.arctan2(x * sc, rho_c * cc * c0 - y * sc * s0)
+        th, tw = self.tex.shape[:2]
+        self.mapy = ((np.pi / 2 - phi) / np.pi * th).astype(np.float32)
+        self.dlam = np.degrees(dlam).astype(np.float32)
+        shade = (0.32 + 0.68 * cc) * self.mask
+        self.shade = shade.astype(np.float32)[..., None]
+        # quầng khí quyển
+        ring = np.zeros((n + 120, n + 120), np.float32)
+        cv2.circle(ring, (n // 2 + 60, n // 2 + 60), self.r + 4, 1.0, 10, cv2.LINE_AA)
+        self.halo = cv2.GaussianBlur(ring, (0, 0), 18)
+        self.hl = set(spec.get("highlight") or [])
+        self.polys = [(iso, pts) for iso, pts, _ in load_map() if iso in self.hl] if self.hl else []
+        self.grid = None
+
+    def lon0(self, t):
+        k = e_io(clamp((t - 0.15) / max(0.6, self.dur * 0.55)))
+        a, b = self.A[0], self.B[0]
+        d = ((b - a + 540) % 360) - 180
+        mid = a + d * 0.5
+        return lerp(a, mid, k) + 4 * t / self.dur
+
+    def proj(self, v, lon0):
+        """vector 3D -> (x, y màn hình, z sâu)."""
+        lo = math.radians(lon0)
+        x1 = -v[0] * math.sin(lo) + v[1] * math.cos(lo)
+        y0 = v[0] * math.cos(lo) + v[1] * math.sin(lo)
+        s0, c0 = math.sin(self.lat0), math.cos(self.lat0)
+        yv = -y0 * s0 + v[2] * c0
+        zv = y0 * c0 + v[2] * s0
+        return self.cx + x1 * self.r, self.cy - yv * self.r, zv
+
+    def render(self, t, dur, cam):
+        f = np.empty((H, W, 3), np.uint8)
+        f[:] = BOARD_BG
+        sp = 110
+        for gx in range(0, W, sp):
+            cv2.line(f, (gx, 0), (gx, H), BOARD_GRID, 1)
+        for gy in range(0, H, sp):
+            cv2.line(f, (0, gy), (W, gy), BOARD_GRID, 1)
+        lon0 = self.lon0(t)
+        th, tw = self.tex.shape[:2]
+        mapx = np.mod((self.dlam + lon0 + 180.0) / 360.0 * tw, tw).astype(np.float32)
+        sph = cv2.remap(np.asarray(self.tex), mapx, self.mapy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+        sph = (sph * self.shade).astype(np.uint8)
+        r = self.r
+        x0, y0 = self.cx - r, self.cy - r
+        roi = f[y0:y0 + 2 * r + 1, x0:x0 + 2 * r + 1]
+        m = self.mask[..., None]
+        roi[:] = np.where(m, sph, roi)
+        # quầng sáng
+        hx0, hy0 = x0 - 60, y0 - 60
+        hroi = f[hy0:hy0 + self.halo.shape[0], hx0:hx0 + self.halo.shape[1]]
+        hc = np.array(col(self.s.get("glow", "blue")), np.float32) * 0.55
+        hroi[:] = np.clip(hroi + self.halo[..., None] * hc, 0, 255).astype(np.uint8)
+        # đường biên nước được chọn
+        prog = clamp((t - 0.1) / 1.2)
+        for iso, pts in self.polys:
+            lat = np.degrees(2 * np.arctan(np.exp(np.radians(-pts[:, 1]))) - np.pi / 2)
+            lo, la = np.radians(pts[:, 0]), np.radians(lat)
+            vx, vy, vz = np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)
+            l0 = math.radians(lon0)
+            x1 = -vx * math.sin(l0) + vy * math.cos(l0)
+            yy0 = vx * math.cos(l0) + vy * math.sin(l0)
+            s0, c0 = math.sin(self.lat0), math.cos(self.lat0)
+            yv = -yy0 * s0 + vz * c0
+            zv = yy0 * c0 + vz * s0
+            if zv.max() < 0:
+                continue
+            q = np.stack([self.cx + x1 * r, self.cy - yv * r], 1)
+            q = q[: max(2, int(len(q) * prog))]
+            vis = zv[: len(q)] > 0
+            colr = C["lime"] if iso == "VNM" else (240, 240, 240)
+            seg = []
+            for pt, vv in zip(q, vis):
+                if vv:
+                    seg.append(pt)
+                elif len(seg) > 1:
+                    cv2.polylines(f, [np.int32(np.array(seg) * 4)], False, colr, 2, cv2.LINE_AA, shift=2)
+                    seg = []
+                else:
+                    seg = []
+            if len(seg) > 1:
+                cv2.polylines(f, [np.int32(np.array(seg) * 4)], False, colr, 2, cv2.LINE_AA, shift=2)
+        # quỹ đạo cong
+        va, vb = _vec(*self.A), _vec(*self.B)
+        om = math.acos(clamp(float(va @ vb), -1, 1))
+        ka = clamp((t - self.dur * 0.3) / max(0.8, self.dur * 0.4))
+        colr = col(self.s.get("color", "red"))
+        pts = []
+        for u in np.linspace(0, e_io(ka), 90):
+            if om < 1e-4:
+                v = va
+            else:
+                v = (math.sin((1 - u) * om) * va + math.sin(u * om) * vb) / math.sin(om)
+            v = v * (1 + 0.22 * math.sin(math.pi * u) * min(1, om))
+            pts.append(self.proj(v, lon0))
+        if len(pts) > 1:
+            glow = np.zeros((H // 4, W // 4, 3), np.uint8)
+            for i in range(0, len(pts) - 1, 2):
+                (x1_, y1_, z1), (x2_, y2_, z2) = pts[i], pts[i + 1]
+                if z1 < -0.15 and math.hypot(x1_ - self.cx, y1_ - self.cy) < r:
+                    continue
+                cv2.line(f, (int(x1_), int(y1_)), (int(x2_), int(y2_)), colr, 4, cv2.LINE_AA)
+                cv2.line(glow, (int(x1_ / 4), int(y1_ / 4)), (int(x2_ / 4), int(y2_ / 4)), colr, 3, cv2.LINE_AA)
+            glow = cv2.resize(cv2.GaussianBlur(glow, (0, 0), 3), (W, H))
+            f = cv2.add(f, glow)
+            hx, hy, _ = pts[-1]
+            if ka < 1:
+                cv2.circle(f, (int(hx), int(hy)), 11, (255, 255, 255), -1, cv2.LINE_AA)
+        # ghim + sóng radar
+        for i, (p, nm) in enumerate(((self.A, self.s["from"].get("name", "")), (self.B, self.s["to"].get("name", "")))):
+            x, y, z = self.proj(_vec(*p), lon0)
+            if z <= 0.02:
+                continue
+            ap = clamp((t - (0.2 if i == 0 else self.dur * 0.3 + max(0.8, self.dur * 0.4))) / 0.3)
+            if ap <= 0:
+                continue
+            cv2.circle(f, (int(x), int(y)), int(10 * e_back(ap)), colr if i else (255, 255, 255), -1, cv2.LINE_AA)
+            if i == 1:
+                for k in range(3):
+                    ph = ((t * 0.9 + k / 3) % 1.0)
+                    rr = int(16 + 120 * ph)
+                    ov = f.copy()
+                    cv2.circle(ov, (int(x), int(y)), rr, colr, 3, cv2.LINE_AA)
+                    cv2.addWeighted(ov, 0.8 * (1 - ph), f, 1 - 0.8 * (1 - ph), 0, f)
+            if nm:
+                if not hasattr(self, "_lab"):
+                    self._lab = {}
+                if nm not in self._lab:
+                    self._lab[nm] = text_sprite(nm, size=40, kind="xbi", color="white", shadow=True).a
+                blit(f, self._lab[nm], x, y - 46, 1.0, ap)
+        return cv2.multiply(f, vignette(), scale=1 / 255)
+
+
+# ================================================================== CHIA ĐÔI MÀN HÌNH CHÉO
+class Split(El):
+    def __init__(self, spec, beat):
+        super().__init__(spec, beat)
+        self.sides = []
+        images = beat.images
+        for k, side in enumerate((spec.get("left") or {}, spec.get("right") or {})):
+            p = images.get(side.get("img")) if side.get("img") else None
+            if p and Path(p).exists():
+                im = cv2.cvtColor(cv2.imread(str(p)), cv2.COLOR_BGR2RGB)
+                s = max(W / im.shape[1], H / im.shape[0])
+                im = cv2.resize(im, (math.ceil(im.shape[1] * s), math.ceil(im.shape[0] * s)), interpolation=cv2.INTER_AREA)
+                y0, x0 = (im.shape[0] - H) // 2, (im.shape[1] - W) // 2
+                im = im[y0:y0 + H, x0:x0 + W]
+                g = cv2.cvtColor(cv2.cvtColor(im, cv2.COLOR_RGB2GRAY), cv2.COLOR_GRAY2RGB)
+                im = cv2.convertScaleAbs(cv2.addWeighted(g, 0.75, im, 0.25, 0), alpha=0.7)
+            else:
+                im = np.empty((H, W, 3), np.uint8)
+                im[:] = (30, 30, 32) if k == 0 else (24, 24, 26)
+                pc = person_sprite(260, side.get("color", "lime" if k == 0 else "red")).a
+                blit(im, pc, W * (0.26 if k == 0 else 0.76), H * (0.55 if k == 0 else 0.42), 1.0, 0.9)
+            colr = side.get("color", "lime" if k == 0 else "red")
+            lab = _stack([_txt_img(side.get("caption"), 40, "semi_i", "white", 460),
+                          _txt_img(side.get("label", ""), 78, "black", colr, 500, upper=True)], 2)
+            self.sides.append((im, pil_to_np(lab) if lab is not None else None, colr))
+        poly_l = np.array([[0, 0], [W * 0.66, 0], [W * 0.34, H], [0, H]], np.int32)
+        ml = np.zeros((H, W), np.uint8)
+        cv2.fillPoly(ml, [poly_l], 255, cv2.LINE_AA)
+        self.ml = (ml.astype(np.float32) / 255)[..., None]
+        self.vs = text_sprite("VS", size=110, kind="black", color="white", shadow=True).a
+
+    def sfx(self):
+        return [(self.t0, "whoosh"), (self.t0 + 0.35, "whoosh"), (self.t0 + 0.7, "stamp")]
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        kl, kr = e_out(clamp(pin / 0.45)), e_out(clamp((pin - 0.3) / 0.45))
+        L = np.roll(self.sides[0][0], -int((1 - kl) * W), axis=1)
+        R = np.roll(self.sides[1][0], int((1 - kr) * W), axis=1)
+        if kl < 1:
+            L[:, W - int((1 - kl) * W):] = f[:, W - int((1 - kl) * W):]
+        if kr < 1:
+            R[:, :int((1 - kr) * W)] = f[:, :int((1 - kr) * W)]
+        out = (L * self.ml + R * (1 - self.ml)).astype(np.uint8)
+        f[:] = out
+        if kr > 0.6:
+            a = clamp((kr - 0.6) / 0.4)
+            glow = np.zeros((H // 4, W // 4, 3), np.uint8)
+            cv2.line(glow, (int(W * 0.66 / 4), 0), (int(W * 0.34 / 4), H // 4), (255, 255, 255), 3, cv2.LINE_AA)
+            glow = cv2.resize(cv2.GaussianBlur(glow, (0, 0), 4), (W, H))
+            cv2.addWeighted(f, 1.0, glow, 0.8 * a, 0, f)
+            cv2.line(f, (int(W * 0.66), 0), (int(W * 0.34), H), (255, 255, 255), 6, cv2.LINE_AA)
+        for k, (im, lab, colr) in enumerate(self.sides):
+            kk = kl if k == 0 else kr
+            if lab is not None and kk > 0.5:
+                x, y = (W * 0.27, H * 0.22) if k == 0 else (W * 0.73, H * 0.80)
+                blit(f, lab, x, y + 40 * (1 - e_out((kk - 0.5) * 2)), 1.0, clamp((kk - 0.5) * 3) * (1 - pout))
+        vk = clamp((pin - 0.7) / 0.25)
+        if vk > 0:
+            blit(f, self.vs, W / 2, H / 2, 2.2 - 1.2 * e_out(vk), clamp(vk * 3) * (1 - pout))
+
+
+# ================================================================== HỒ SƠ GIẤY RÁCH
+def torn_paper(w, h, seed=3):
+    rng = np.random.default_rng(seed)
+    pad = 40
+    img = np.zeros((h + pad * 2, w + pad * 2, 4), np.uint8)
+    top = [(pad + x, pad + rng.integers(-6, 7)) for x in range(0, w + 1, 18)]
+    right = [(pad + w + rng.integers(-5, 6), pad + y) for y in range(0, h + 1, 22)]
+    bot = [(pad + x, pad + h + rng.integers(-14, 15)) for x in range(w, -1, -14)]   # mép dưới rách mạnh
+    left = [(pad + rng.integers(-5, 6), pad + y) for y in range(h, -1, -22)]
+    poly = np.array(top + right + bot + left, np.int32)
+    mask = np.zeros(img.shape[:2], np.uint8)
+    cv2.fillPoly(mask, [poly], 255, cv2.LINE_AA)
+    noise = rng.normal(0, 1, (img.shape[0] // 3, img.shape[1] // 3)).astype(np.float32)
+    noise = cv2.resize(cv2.GaussianBlur(noise, (0, 0), 1.5), (img.shape[1], img.shape[0]))
+    base = np.clip(236 + noise * 7, 200, 255)
+    img[..., 0] = base
+    img[..., 1] = np.clip(base - 4, 0, 255)
+    img[..., 2] = np.clip(base - 14, 0, 255)
+    img[..., 3] = mask
+    sh = np.zeros_like(img)
+    sh[..., 3] = cv2.GaussianBlur(np.roll(mask, (14, 8), (0, 1)), (0, 0), 12) * 0.7
+    out = Image.fromarray(sh)
+    out.alpha_composite(Image.fromarray(img))
+    return out, pad
+
+
+class Dossier(El):
+    """Tờ hồ sơ giấy rách: tiêu đề + các dòng hiện lần lượt (gõ chữ)."""
+
+    def __init__(self, spec, beat):
+        super().__init__(spec, beat)
+        items = [it if isinstance(it, dict) else {"label": str(it)} for it in (spec.get("items") or [])][:5]
+        w = 880
+        rows = []
+        fnt = font("xb", 44)
+        for i, it in enumerate(items):
+            rows.append(_txt_img(f"{i + 1:02d}   {it.get('label', '')}", 44, "xb", "black", w - 120))
+        head = _txt_img(spec.get("head", "HỒ SƠ"), 34, "xb", "red", w - 100, upper=True)
+        ttl = _txt_img(spec.get("heading", ""), 66, "black", "black", w - 100, upper=True)
+        hgt = 120 + (head.height if head else 0) + (ttl.height + 30 if ttl else 0) + sum(r.height + 34 for r in rows) + 60
+        paper, pad = torn_paper(w, hgt, seed=len(spec.get("heading", "")) + 7)
+        d = ImageDraw.Draw(paper)
+        y = pad + 60
+        if head:
+            paper.alpha_composite(head, (pad + 56, y))
+            y += head.height + 6
+            d.line((pad + 56, y, pad + w - 56, y), fill=(200, 40, 40, 255), width=3)
+            y += 20
+        if ttl:
+            paper.alpha_composite(ttl, (pad + 56, y))
+            y += ttl.height + 30
+        self.rows = []
+        for r in rows:
+            self.rows.append((pad + 56, y, r))
+            y += r.height + 34
+        self.paper = pil_to_np(paper)
+        self.rows_np = [(x, yy, pil_to_np(r)) for x, yy, r in self.rows]
+        self.cues = [beat.when(it.get("cue") or {"auto": 0.15 + 0.7 * i / max(1, len(items))},
+                               0.15 + 0.7 * i / max(1, len(items))) for i, it in enumerate(items)]
+        self.rot = float(spec.get("rot", -2.5))
+
+    def sfx(self):
+        return [(self.t0, "paper")] + [(c, "pop") for c in self.cues]
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        a = self.paper.copy()
+        for (x, y, r), c in zip(self.rows_np, self.cues):
+            k = clamp((t - c) / 0.35)
+            if k <= 0:
+                continue
+            ww = max(1, int(r.shape[1] * k))
+            sub = r[:, :ww]
+            h_, w_ = sub.shape[:2]
+            roi = a[y:y + h_, x:x + w_]
+            al = sub[..., 3:4].astype(np.float32) / 255
+            roi[..., :3] = (roi[..., :3] * (1 - al) + sub[..., :3] * al).astype(np.uint8)
+        k = e_back(clamp(pin / 0.5), 1.1)
+        if self.rot:
+            hh, ww = a.shape[:2]
+            M = cv2.getRotationMatrix2D((ww / 2, hh / 2), self.rot * (1.6 - 0.6 * k), 1)
+            a = cv2.warpAffine(a, M, (ww, hh), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0, 0))
+        sx, sy, z = self.screen(cam)
+        blit(f, a, sx, sy + 260 * (1 - k), z * self.scale, clamp(pin / 0.15) * (1 - pout))
+
+
+ELEMENTS.update({"split": Split, "dossier": Dossier})
+
+
 # ------------------------------------------------------------------ dựng
 def make_beats(story, infos, images, ai_keys, work):
     beats, t = [], 0.0
     specs = [dict(b) for b in story["beats"]]
+    used = {}
+    for sp in specs:                         # một ảnh nền dùng tối đa 2 lần, tránh lặp hình
+        k = sp.get("bg_img")
+        if k:
+            used[k] = used.get(k, 0) + 1
+            if used[k] > 2:
+                sp.pop("bg_img", None)
     for i in range(1, len(specs)):          # các beat bảng liền nhau: camera lướt liên tục, không chuyển cảnh
         if specs[i].get("kind") == "board" and specs[i - 1].get("kind") == "board":
             specs[i]["enter"] = "board"
@@ -3576,6 +4138,13 @@ def build(story, work, images, out_path, use_tts=True, workers=2, ai_keys=()):
     if any((b.get("kind") == "map" or (b.get("bg") or {}).get("type") == "map") for b in story["beats"]):
         load_map()
         build_satellite(story)
+        try:
+            fetch_detail(story)
+        except Exception as e:
+            print("Bỏ qua ảnh vệ tinh nét cao:", e)
+    if any(b.get("kind") == "globe" for b in story["beats"]):
+        load_map()
+        globe_texture()
     work = Path(work)
     infos = prepare(story, work, images, use_tts)
     lite = [{"words": x["words"], "speech": x["speech"]} for x in infos]
@@ -3663,8 +4232,13 @@ def collect_images(story, work, gen=None, pexels=None):
                     return k, p, "url"
             except Exception as e:
                 print("Ảnh URL lỗi:", k, e)
-        if spec.get("pexels") and pexels and pexels(spec["pexels"], p):
-            return k, p, "pexels"
+        if spec.get("pexels") and pexels:
+            try:
+                ok = pexels(spec["pexels"], p, desc=spec.get("ai") or spec["pexels"])
+            except TypeError:
+                ok = pexels(spec["pexels"], p)
+            if ok:
+                return k, p, "pexels"
         if spec.get("ai") and gen and gen(spec["ai"], p):
             return k, p, "ai"
         return k, None, None
