@@ -1143,9 +1143,11 @@ DIVE_LAYERS = ((9, 8), (12, 10), (14, 12))       # (mức zoom, số ô mỗi ch
 
 def _grade_sat(img):
     gray = cv2.cvtColor(cv2.cvtColor(img, cv2.COLOR_RGB2GRAY), cv2.COLOR_GRAY2RGB)
-    img = cv2.addWeighted(img, 0.7, gray, 0.3, 0)
-    img = cv2.convertScaleAbs(img, alpha=0.62, beta=-6)
-    return cv2.add(img, np.full_like(img, (0, 4, 10)))
+    img = cv2.addWeighted(img, 0.45, gray, 0.55, 0)            # gần đen trắng như kênh mẫu, vẫn thấy rõ đường phố
+    lab = cv2.cvtColor(img, cv2.COLOR_RGB2LAB)
+    lab[..., 0] = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8)).apply(lab[..., 0])
+    img = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+    return cv2.convertScaleAbs(img, alpha=0.92, beta=4)
 
 
 def fetch_detail(story):
@@ -2026,7 +2028,8 @@ def _expand(spec):
             s["bg"]["camera"] += [
                 {"at": {"auto": 0.74}, "_auto": 0.74, "lon": dv["lon"], "lat": dv["lat"], "z": 1300, "move": 0.95},
                 {"at": {"auto": 0.9}, "_auto": 0.9, "lon": dv["lon"], "lat": dv["lat"], "z": 5200, "move": 0.85}]
-            if dv.get("name"):
+            if dv.get("name") and dv["name"].strip().lower() not in (str(to.get("name", "")).strip().lower(),
+                                                                       str(fr.get("name", "")).strip().lower()):
                 E.append({"type": "maplabel", "text": dv["name"], "lon": dv["lon"], "lat": dv["lat"], "size": 46,
                           "color": "lime", "dot": True, "min_z": 900, "at": {"auto": 0.8}, "_auto": 0.8})
         for ci, cl in enumerate((spec.get("clusters") or [])[:4]):
