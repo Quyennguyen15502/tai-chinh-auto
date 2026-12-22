@@ -1753,8 +1753,8 @@ def shot_layers(path, hl, w=920, source="", date=""):
     img = Image.open(path).convert("RGB")
     s = w / img.width
     img = img.resize((w, int(img.height * s)), Image.LANCZOS)
-    if img.height > 1150:
-        img = img.crop((0, 0, w, 1150))
+    if img.height > 1000:
+        img = img.crop((0, 0, w, 1000))
     bar_h = 64
     border = 10
     cw, ch = w + border * 2, img.height + bar_h + border * 2
@@ -1788,7 +1788,7 @@ class News(El):
         self.shot = None
         if spec.get("shot") and Path(spec["shot"]).exists():
             try:
-                self.shot, self.boxes = shot_layers(spec["shot"], spec.get("shot_hl"), ival(spec.get("w"), 900) + 20,
+                self.shot, self.boxes = shot_layers(spec["shot"], spec.get("shot_hl"), min(820, ival(spec.get("w"), 820)),
                                                     spec.get("source", ""), spec.get("date", ""))
                 self.rot = float(spec.get("rot", 0)) * 0.6
                 self.done = None
@@ -2119,7 +2119,7 @@ def _expand(spec):
             E.append({"type": "news", "source": c.get("source", ""), "date": c.get("date", ""),
                       "shot": c.get("shot"), "shot_hl": c.get("shot_hl"),
                       "headline": c.get("headline", ""), "note": c.get("note", ""), "x": 540 + (25 if i % 2 else -20),
-                      "y": y0 + i * step, "rot": (-2.2 if i % 2 == 0 else 1.8),
+                      "y": (1110 if c.get("shot") else y0 + i * step), "rot": (-2.2 if i % 2 == 0 else 1.8),
                       **({"at": {"auto": 0.02}, "_auto": 0.02} if n == 1 and not c.get("cue") else _cue(c, i, n, 0.05, 0.6))})
 
     elif kind == "flow":
