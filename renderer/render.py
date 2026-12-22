@@ -192,12 +192,100 @@ def pixabay_image(keyword, out):
     return False
 
 
-def stock_image(keyword, out):
-    """Ảnh thật: Pexels (nếu có key) rồi tới Pixabay."""
-    if PEXELS_KEY and pexels_image(keyword, out):
-        USED_STOCK.add("Pexels")
+USED_IDS = set()
+VISION_MODELS = [m.strip() for m in (os.getenv("AI_VISION_MODELS") or "gemini-3-flash,gemini-3.8-flash,gpt-6.2-astra").split(",") if m.strip()]
+
+
+def vision_pick(desc, thumbs):
+    """Nhờ model AI có thị giác chọn ảnh đúng chủ đề nhất trong các ảnh ứng viên. -1 = không ảnh nào hợp."""
+    if not AI_API_KEY or not thumbs:
+        print("  thị giác: thiếu khoá AI hoặc ảnh")
+        return None
+    import base64
+    content = [{"type": "text", "text":
+                f"Mô tả ảnh nền cần cho video tài chính: \"{desc}\".\nDưới đây là {len(thumbs)} ảnh ứng viên đánh số từ 0. "
+                "Chọn ảnh khớp mô tả nhất về chủ thể và bối cảnh (không có logo thương hiệu, không chữ lớn, không lạc đề). "
+                "Nếu không ảnh nào thật sự khớp, trả -1. Chỉ trả về đúng một số nguyên."}]
+    for b in thumbs:
+        content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(b).decode()}})
+    for model in VISION_MODELS:
+        try:
+            r = requests.post(f"{AI_BASE_URL}/chat/completions", headers={"Authorization": f"Bearer {AI_API_KEY}"},
+                              json={"model": model, "temperature": 0, "max_tokens": 20,
+                                    "messages": [{"role": "user", "content": content}]}, timeout=90)
+            txt = (r.json().get("choices") or [{}])[0].get("message", {}).get("content", "")
+            m = re.search(r"-?\d+", str(txt))
+            if m:
+                v = int(m.group())
+                if v == len(thumbs):              # model đếm từ 1
+                    v -= 1
+                print(f"  thị giác ({model}) chọn {v}/{len(thumbs)}")
+                return v if -1 <= v < len(thumbs) else None
+            print(f"  thị giác ({model}) không rõ:", str(txt)[:80] or r.text[:120])
+        except Exception as e:
+            print(f"  thị giác ({model}) lỗi:", e)
+    return None
+
+
+def stock_image(keyword, out, desc=None):
+    """Ảnh thật: lấy ứng viên từ Pexels/Pixabay, AI thị giác chọn ảnh đúng chủ đề; không hợp -> để AI vẽ."""
+    cands = stock_candidates(keyword)
+    cands = [c for c in cands if c["id"] not in USED_IDS][:6]
+    if not cands:
+        return False
+    thumbs = []
+    for c in cands:
+        try:
+            thumbs.append(requests.get(c["thumb"], timeout=30).content)
+        except Exception:
+            thumbs.append(b"")
+    ok = [(c, t) for c, t in zip(cands, thumbs) if len(t) > 1000]
+    print(f"  ứng viên ảnh '{keyword}': {len(cands)}, tải được {len(ok)}")
+    pick = vision_pick(desc or keyword, [t for _, t in ok]) if ok else None
+    if pick == -1:
+        print(f"  ảnh kho lạc đề, bỏ: {keyword}")
+        return False
+    if pick is None:                         # không hỏi được AI: giữ cách lọc theo nhãn cũ
+        if PEXELS_KEY and pexels_image(keyword, out):
+            USED_STOCK.add("Pexels")
+            return True
+        return pixabay_image(keyword, out)
+    c = ok[pick][0]
+    try:
+        out.write_bytes(requests.get(c["full"], timeout=60).content)
+        Image.open(out).verify()
+        USED_IDS.add(c["id"])
+        USED_STOCK.add(c["src"])
+        print(f"  ảnh {c['src']} (AI chọn #{pick}): {keyword}")
         return True
-    return pixabay_image(keyword, out)
+    except Exception as e:
+        print("Tải ảnh kho lỗi:", e)
+        return False
+
+
+def stock_candidates(keyword):
+    out = []
+    if PEXELS_KEY and keyword:
+        try:
+            r = requests.get("https://api.pexels.com/v1/search", timeout=30, headers={"Authorization": PEXELS_KEY},
+                             params={"query": keyword, "orientation": "portrait", "per_page": 6})
+            for ph in r.json().get("photos", []):
+                out.append({"id": f"px{ph['id']}", "thumb": ph["src"]["medium"], "full": ph["src"]["large2x"], "src": "Pexels"})
+        except Exception as e:
+            print("Pexels lỗi:", e)
+    if PIXABAY_KEY and keyword:
+        try:
+            r = requests.get("https://pixabay.com/api/", timeout=30, params={
+                "key": PIXABAY_KEY, "q": keyword[:100], "image_type": "photo", "safesearch": "true", "per_page": 8,
+                "order": "popular"})
+            brands = ("nike", "adidas", "apple", "iphone", "coca", "pepsi", "samsung", "logo", "brand", "mcdonald")
+            for h in r.json().get("hits", []):
+                if h.get("largeImageURL") and not any(b in h.get("tags", "").lower() for b in brands):
+                    out.append({"id": f"pb{h['id']}", "thumb": h.get("webformatURL") or h["previewURL"],
+                                "full": h["largeImageURL"], "src": "Pixabay"})
+        except Exception as e:
+            print("Pixabay lỗi:", e)
+    return out
 
 
 def pexels_image(keyword, out):
