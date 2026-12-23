@@ -1945,6 +1945,8 @@ def _auto(i, n, lo=0.12, hi=0.8):
 
 def _cue(d, i, n, lo=0.12, hi=0.8):
     """at = từ khoá AI chọn; nếu không có / không khớp thì rải đều theo thời lượng câu thoại"""
+    if i == 0:                                   # phần tử đầu tiên luôn hiện ngay, tránh khung trống
+        return {"at": {"auto": min(lo, 0.15)}, "_auto": min(lo, 0.15)}
     return {"at": d.get("cue") or {"auto": _auto(i, n, lo, hi)}, "_auto": _auto(i, n, lo, hi)}
 
 
@@ -2177,7 +2179,7 @@ def _expand(spec):
         E.append({"type": "number", "value": num(spec["value"]), "dec": spec.get("dec", 0), "prefix": spec.get("prefix", ""),
                   "suffix": spec.get("suffix", ""), "y": 880, "size": spec.get("value_size", _nsize),
                   "color": spec.get("color", "lime"), "label": spec.get("label"), "label_size": 54,
-                  **_cue({"cue": spec.get("cue")}, 0, 2, 0.15, 0.5)})
+                  "at": {"auto": 0.05}})                     # con số chính hiện ngay đầu cảnh
         if spec.get("sub"):
             _sl = len(re.sub(r"\[/?\w+\]", "", str(spec["sub"])))
             E.append({"type": "title", "text": spec["sub"], "y": 1250, "size": 104 if _sl <= 12 else (78 if _sl <= 22 else 60),
@@ -2195,7 +2197,9 @@ def _expand(spec):
             raise ValueError("bars không có số hợp lệ")
         if len(items) == 1:                          # 1 cột trông trống trải -> dùng số lớn
             it = items[0]
-            return _expand(dict(spec, kind="number", value=it["value"], suffix=spec.get("unit", "%"),
+            v = it["value"]
+            return _expand(dict(spec, kind="number", value=v, suffix=spec.get("unit", "%"),
+                                dec=0 if float(v).is_integer() else (2 if abs(v * 10 - round(v * 10)) > 1e-6 else 1),
                                 label=it.get("label", ""), items=None))
         n = len(items)
         its = []
@@ -3406,6 +3410,8 @@ class Board:
                     parent = None
                 auto = 0.06 + 0.8 * k / n_sp
                 t = b.start + b.when(ns.get("cue") or {"auto": auto}, auto)
+                if k == 0:                           # ô đầu tiên của mỗi cảnh hiện ngay, không để bảng trống
+                    t = min(t, b.start + LEAD + 0.12 * b.speech)
                 node = {"spec": ns, "spr": spr, "w": spr.a.shape[1] - 40, "h": spr.a.shape[0] - 40,
                         "parent": parent, "dir": ns.get("dir", "down") if ns.get("dir") in DIRS else "down",
                         "beat": b, "t": t, "type": ns.get("type", "box"),
