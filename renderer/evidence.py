@@ -144,3 +144,67 @@ def cutouts(script, images, work):
             print("  cắt nền lỗi", k, e)
     print(f"Cắt nền sticker: {len(res)}/{len(keys)}")
     return res
+
+
+PROP_TMPL = ("3D isometric render of {d}, single object, centered, isolated on a pure white background, "
+             "soft studio lighting, glossy realistic materials, slight top-down angle, no text, no logo, no people")
+
+
+def add_props(script):
+    """Thêm yêu cầu ảnh vật thể 3D cho cảnh hook bản đồ. Trả về danh sách khoá cần cắt nền."""
+    keys = []
+    imgs = script.setdefault("images", {})
+    for bi, b in enumerate(script.get("beats", [])):
+        if b.get("kind") != "map":
+            continue
+        items = []
+        if isinstance(b.get("hook"), dict):
+            items.append(b["hook"])
+        items += [m for m in (b.get("markers") or [])[:3] if isinstance(m, dict)]
+        for j, it in enumerate(items):
+            d = str(it.get("prop") or "").strip()
+            if not d or len(keys) >= 4:
+                continue
+            k = f"_prop{bi}_{j}"
+            imgs[k] = {"ai": PROP_TMPL.format(d=d[:160])}
+            it["img"] = k
+            keys.append(k)
+    return keys
+
+
+def prop_cutouts(keys, images, work):
+    """Cắt nền trắng của ảnh vật thể 3D (rembg, dự phòng: tách nền trắng bằng ngưỡng)."""
+    from PIL import Image
+    import numpy as np
+    res = {}
+    sess = None
+    try:
+        from rembg import new_session, remove
+        sess = new_session("isnet-general-use")
+    except Exception as e:
+        print("rembg vật thể lỗi, dùng tách nền trắng:", e)
+    for k in keys:
+        p = images.get(k)
+        if not p:
+            continue
+        try:
+            src = Image.open(p).convert("RGB")
+            src.thumbnail((900, 900))
+            if sess is not None:
+                cut = remove(src, session=sess)
+            else:
+                a = np.array(src).astype(int)
+                mask = ((a > 235).all(axis=2) == False).astype("uint8") * 255
+                cut = src.convert("RGBA")
+                cut.putalpha(Image.fromarray(mask))
+            bb = cut.getbbox()
+            if not bb:
+                continue
+            cut = cut.crop(bb)
+            out = Path(work) / f"cut_{k}.png"
+            cut.save(out)
+            res[k] = str(out)
+        except Exception as e:
+            print("  cắt vật thể lỗi", k, e)
+    print(f"Vật thể 3D: {len(res)}/{len(keys)}")
+    return res

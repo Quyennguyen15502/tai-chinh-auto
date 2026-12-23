@@ -1171,7 +1171,7 @@ def fetch_detail(story):
         if b.get("kind") != "map" or b.get("dive") is False:
             continue
         p = b.get("dive") if isinstance(b.get("dive"), dict) else None
-        p = p or b.get("to") or {"lon": 106.70, "lat": 10.78}
+        p = p or b.get("place") or b.get("to") or {"lon": 106.70, "lat": 10.78}
         lon, lat = num(p.get("lon")), num(p.get("lat"))
         if lon is None or lat is None:
             continue
@@ -1987,7 +1987,10 @@ def _expand(spec):
         e.update(kw)
         E.append(e)
 
-    if kind == "map":
+    if kind == "map" and (spec.get("hook") or spec.get("place")):
+        expand_maphook(spec, s, E, T, title, _cue)
+
+    elif kind == "map":
         HN, SG = {"name": "Hà Nội", "lon": 105.85, "lat": 21.03}, {"name": "TP.HCM", "lon": 106.70, "lat": 10.78}
 
         def _pt(v, dflt):
@@ -2644,9 +2647,9 @@ def ensure_map_intro(story):
     for i in (0, 1):
         if i < len(s["beats"]) and s["beats"][i].get("kind") == "headline":
             b = s["beats"][i]
-            fr, to = VN_ROUTE
-            b.update(kind="map", **{"from": dict(fr), "to": dict(to)}, highlight=["VNM"], z_from=6, z_mid=13, z_to=54,
-                     focus={"lon": 108.6, "lat": 15.6})
+            b.update(kind="map", place={"name": "Hà Nội", "lon": 105.85, "lat": 21.03},
+                     hook={"value": re.sub(r"\[/?\w+\]", "", str(b.get("title", ""))).split("\n")[0][:28],
+                           "icon": "banknote"})
             for k in ("bg_img", "stamp", "flags", "tag", "y"):
                 b.pop(k, None)
             print(f"Thêm bản đồ vệ tinh vào cảnh {i + 1}")
@@ -3030,7 +3033,8 @@ def post(f, beats, i, T, total):
 def make_thumbnail(story, images, out, ai_keys=()):
     """Ảnh bìa 1080x1920 theo mẫu edit đang dùng."""
     th = THEME
-    paths = [images.get(story.get("thumb_img"))] + [images[k] for k in images if k not in ai_keys] + list(images.values())
+    real = {k: v for k, v in images.items() if not str(k).startswith("_prop") and not str(k).endswith("__cut")}
+    paths = [images.get(story.get("thumb_img"))] + [real[k] for k in real if k not in ai_keys] + list(real.values())
     bgp = next((p for p in paths if p and Path(p).exists()), None)
     if bgp:
         im = cv2.cvtColor(cv2.imread(str(bgp)), cv2.COLOR_BGR2RGB)
@@ -3982,6 +3986,275 @@ class Dossier(El):
 
 
 ELEMENTS.update({"split": Split, "dossier": Dossier})
+
+
+# ================================================================== HOOK BẢN ĐỒ (kiểu kênh mẫu)
+def prop_fallback(icon="banknote", size=360, color="lime"):
+    """Không có ảnh vật thể 3D: vẽ khối vuông nổi 3D có icon."""
+    s = size
+    img = Image.new("RGBA", (s + 60, s + 90), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    c = col(color)
+    dark = tuple(int(v * 0.45) for v in c)
+    for k in range(26, 0, -2):                                   # thành khối
+        d.rounded_rectangle((30, 30 + k, 30 + s, 30 + s * 0.8 + k), 40, fill=dark + (255,))
+    d.rounded_rectangle((30, 30, 30 + s, 30 + s * 0.8), 40, fill=c + (255,))
+    ic = icon_sprite(icon, int(s * 0.42), "black")
+    if ic is not None:
+        im = Image.fromarray(ic.a)
+        img.alpha_composite(im, (int(30 + s / 2 - im.width / 2), int(30 + s * 0.4 - im.height / 2)))
+    sh = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    ImageDraw.Draw(sh).ellipse((40, s * 0.8 + 50, s + 20, s * 0.8 + 86), fill=(0, 0, 0, 150))
+    sh = sh.filter(ImageFilter.GaussianBlur(10))
+    sh.alpha_composite(img)
+    return sh
+
+
+def prop_sprite(images, key, size, icon="banknote", color="lime"):
+    p = images.get(str(key) + "__cut") if key else None
+    p = p if p and Path(p).exists() else None
+    if p:
+        im = Image.open(p).convert("RGBA")
+        sc = size / max(im.width, im.height)
+        im = im.resize((max(1, int(im.width * sc)), max(1, int(im.height * sc))), Image.LANCZOS)
+        a = np.array(im.split()[3])                              # bóng đổ mềm cho nổi khối
+        sh = np.zeros((im.height + 60, im.width + 60), np.uint8)
+        sh[40:40 + im.height, 34:34 + im.width] = a
+        sh = cv2.GaussianBlur(sh, (0, 0), 12)
+        out = np.zeros((im.height + 60, im.width + 60, 4), np.uint8)
+        out[..., 3] = (sh * 0.55).astype(np.uint8)
+        o = Image.fromarray(out)
+        o.alpha_composite(im, (30, 20))
+        return o
+    return prop_fallback(icon, int(size * 0.8), color)
+
+
+class MapProp(MapEl):
+    """Vật thể 3D trên bản đồ: bật ra giữa màn hình, rồi bay về đúng toạ độ và thu nhỏ thành điểm mốc."""
+
+    def __init__(self, spec, beat):
+        super().__init__(spec, beat)
+        im = prop_sprite(beat.images, spec.get("img"), int(spec.get("size", 420)), spec.get("icon", "banknote"),
+                         spec.get("color", "lime"))
+        self.spr = Sprite(pil_to_np(im))
+        self.lab = tag_sprite(spec["label"], 38, spec.get("color", "lime")) if spec.get("label") else None
+        self.badge = None
+        if spec.get("badge"):
+            b = Image.new("RGBA", (150, 150), (0, 0, 0, 0))
+            ImageDraw.Draw(b).ellipse((6, 6, 144, 144), fill=col(spec.get("badge_color", "red")) + (235,))
+            t_ = text_sprite(str(spec["badge"]), size=58, kind="black", color="white").a
+            b.alpha_composite(Image.fromarray(t_), (75 - t_.shape[1] // 2, 75 - t_.shape[0] // 2))
+            self.badge = pil_to_np(b)
+        self.fly = beat.when(spec["fly_at"], spec.get("_fly_auto")) if spec.get("fly_at") is not None else None
+        self.fs = float(spec.get("fly_scale", 0.42))
+
+    def sfx(self):
+        out = [(self.t0, "pop")]
+        if self.fly is not None:
+            out.append((self.fly, "whoosh"))
+        if self.badge is not None:
+            out.append((self.t0 + 0.55, "stamp"))
+        return out
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        ax, ay, z = self.lonlat(t) if "lon" in self.s else (self.x, self.y, 1)
+        k = e_back(clamp(pin / 0.45), 1.6)
+        if self.fly is not None:                              # bắt đầu giữa màn hình -> bay về điểm
+            sx0, sy0 = float(self.s.get("x0", W / 2)), float(self.s.get("y0", 820))
+            u = e_io(clamp((t - self.fly) / 0.9))
+            x, y = lerp(sx0, ax, u), lerp(sy0, ay - 40 * u, u)
+            sc = lerp(1.0, self.fs, u)
+        else:
+            x, y, sc = ax, ay - 60, float(self.s.get("scale", 1.0))
+        if not (-400 < x < W + 400 and -400 < y < H + 400):
+            return
+        bob = 6 * math.sin(t * 2.2)
+        blit(f, self.spr.a, x, y + bob, sc * k, clamp(pin / 0.12) * (1 - pout), spr=self.spr)
+        hh = self.spr.a.shape[0] * sc * k
+        if self.lab is not None and pin > 0.25:
+            blit(f, self.lab.a, x, y + bob + hh * 0.5 + 26, 1.0, clamp((pin - 0.25) / 0.3) * (1 - pout))
+        if self.badge is not None and pin > 0.55:
+            kb = e_back(clamp((pin - 0.55) / 0.35), 2.2)
+            ww = self.spr.a.shape[1] * sc * k
+            blit(f, self.badge, x - ww * 0.36, y + bob - hh * 0.32, 0.8 * kb, 1 - pout)
+
+
+class MapLine(MapEl):
+    """Đường dẫn nét đứt có màu chạy từ A tới B trên bản đồ."""
+
+    def sfx(self):
+        return [(self.t0, "whoosh")]
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        bg = self.beat.bg
+        if not isinstance(bg, MapBG):
+            return
+        p = e_io(clamp(pin / float(self.s.get("dur", 0.9))))
+        a, b = self.s["a"], self.s["b"]
+        n = 60
+        pts = []
+        for u in np.linspace(0, p, max(2, int(n * p))):
+            lo, la = lerp(a[0], b[0], u), lerp(a[1], b[1], u)
+            x, y, _ = bg.xy(lo, la, t)
+            bend = math.sin(math.pi * u) * float(self.s.get("bend", 60))
+            pts.append((x, y - bend))
+        c = col(self.s.get("color", "lime"))
+        al = 1 - pout
+        ov = f.copy()
+        for i in range(0, len(pts) - 1):
+            if i % 3 == 2:
+                continue
+            cv2.line(ov, (int(pts[i][0]), int(pts[i][1])), (int(pts[i + 1][0]), int(pts[i + 1][1])), c, 7, cv2.LINE_AA)
+        if p < 1 and pts:
+            cv2.circle(ov, (int(pts[-1][0]), int(pts[-1][1])), 12, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.addWeighted(ov, al, f, 1 - al, 0, f)
+
+
+class MapFrame(MapEl):
+    """Khung viền tự vẽ quanh một vùng trên bản đồ (chốt ý)."""
+
+    def sfx(self):
+        return [(self.t0, "pop")]
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        bg = self.beat.bg
+        if not isinstance(bg, MapBG):
+            return
+        xs, ys = [], []
+        for lo, la in self.s["pts"]:
+            x, y, _ = bg.xy(lo, la, t)
+            xs.append(x)
+            ys.append(y)
+        pad = float(self.s.get("pad", 150))
+        x0, x1 = max(40, min(xs) - pad), min(W - 40, max(xs) + pad)
+        y0, y1 = max(380, min(ys) - pad - 60), min(H - 420, max(ys) + pad)
+        if x1 - x0 < 300:
+            cxm = (x0 + x1) / 2
+            x0, x1 = cxm - 150, cxm + 150
+        per = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+        L = 2 * ((x1 - x0) + (y1 - y0))
+        left = L * e_io(clamp(pin / 0.7))
+        c = col(self.s.get("color", "lime"))
+        for i in range(4):
+            (ax_, ay_), (bx_, by_) = per[i], per[i + 1]
+            seg = math.hypot(bx_ - ax_, by_ - ay_)
+            if left <= 0:
+                break
+            u = min(1.0, left / seg)
+            cv2.line(f, (int(ax_), int(ay_)), (int(lerp(ax_, bx_, u)), int(lerp(ay_, by_, u))), c, 5, cv2.LINE_AA)
+            left -= seg
+
+
+class Tilt(El):
+    """Nghiêng phối cảnh 3D khi camera lao xuống (giả lập camera 3D của After Effects)."""
+
+    def sfx(self):
+        return []
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, _ = lf
+        d = float(self.s.get("dur", 1.1))
+        if pin > d:
+            return
+        k = math.sin(math.pi * pin / d) * float(self.s.get("amount", 0.16))
+        if k < 0.01:
+            return
+        src = np.float32([[0, 0], [W, 0], [W, H], [0, H]])
+        dst = np.float32([[W * k, H * k * 0.35], [W * (1 - k), H * k * 0.35], [W * (1 + k * 0.4), H], [-W * k * 0.4, H]])
+        M = cv2.getPerspectiveTransform(src, dst)
+        f[:] = cv2.warpPerspective(f, M, (W, H), borderMode=cv2.BORDER_REPLICATE)
+
+
+ELEMENTS.update({"mapprop": MapProp, "mapline": MapLine, "mapframe": MapFrame, "tilt": Tilt})
+
+
+def expand_maphook(spec, s, E, T, title, _cue):
+    """Cảnh hook bản đồ: con số + vật thể 3D -> lao camera vào nơi xảy ra -> nhân vật/đối tượng bật lên -> khung chốt."""
+    def P(v):
+        if isinstance(v, dict) and num(v.get("lon")) is not None and num(v.get("lat")) is not None:
+            return dict(v, lon=num(v["lon"]), lat=num(v["lat"]))
+        return None
+    place = P(spec.get("place")) or P(spec.get("to")) or {"name": "Hà Nội", "lon": 105.85, "lat": 21.03}
+    hook = spec.get("hook") if isinstance(spec.get("hook"), dict) else {}
+    marks = [m for m in (P(m) for m in (spec.get("markers") or [])[:3]) if m]
+    in_vn = 101.5 <= lon360(place["lon"]) <= 110.5 and 8.0 <= place["lat"] <= 24.0
+    hl = spec.get("highlight") or (["VNM"] if in_vn else [])
+    wide = {"lon": 106.6, "lat": 15.8, "z": 7.5} if in_vn else {"lon": place["lon"], "lat": place["lat"], "z": 6.5}
+    # khung cuối gói trọn nơi xảy ra + các đối tượng
+    pts = [place] + marks
+    mx = [float(merc(lon360(p["lon"]), p["lat"])[0]) for p in pts]
+    my = [float(merc(lon360(p["lon"]), p["lat"])[1]) for p in pts]
+    span = max(max(mx) - min(mx), (max(my) - min(my)) * 0.62, 1e-3)
+    z_end = clamp((W * 0.58) / span, 20, float(spec.get("z_end", 1100)))
+    # đối tượng quá sát nhau trên màn hình: dàn ra hai bên cho dễ nhìn (giữ đúng hướng tương đối)
+    px_, py_ = mx[0], my[0]
+    dirs = [(-0.75, 0.65), (0.75, 0.65), (0.0, -0.9)]
+    for i, m in enumerate(marks):
+        dx, dy = (mx[i + 1] - px_) * z_end, (my[i + 1] - py_) * z_end
+        d = math.hypot(dx, dy)
+        if d < 330:
+            ux, uy = (dx / d, dy / d) if d > 20 else dirs[i % 3]
+            if abs(ux) < 0.35:
+                ux = dirs[i % 3][0] or ux
+            nx, ny = px_ + ux * 330 / z_end, py_ + uy * 330 / z_end
+            mx[i + 1], my[i + 1] = nx, ny
+            m["lon"] = nx if nx <= 180 else nx - 360
+            m["lat"] = math.degrees(2 * math.atan(math.exp(math.radians(-ny))) - math.pi / 2)
+    cx, cy = (max(mx) + min(mx)) / 2, (max(my) + min(my)) / 2
+    lat_c = math.degrees(2 * math.atan(math.exp(math.radians(-cy))) - math.pi / 2)
+    end = {"lon": cx if cx <= 180 else cx - 360, "lat": lat_c}
+    zoom_at = {"auto": 0.3}
+    s["bg"] = {"type": "map", "highlight": hl, "rot": spec.get("rot", [-6.0, -2.0]), "flag_fill": True,
+               "outline_at": {"auto": 0.02}, "camera": [
+                   {"at": 0, "lon": wide["lon"], "lat": wide["lat"], "z": wide["z"]},
+                   {"at": zoom_at, "_auto": 0.3, "lon": place["lon"], "lat": place["lat"],
+                    "z": min(z_end, 160) if z_end > 160 else z_end * 0.8, "move": 0.7},
+                   {"at": {"auto": 0.42}, "_auto": 0.42, "lon": end["lon"], "lat": end["lat"], "z": z_end, "move": 0.8}]}
+    s["min_dur"] = 4.2
+    E.append({"type": "tilt", "at": zoom_at, "_auto": 0.3, "dur": 1.4, "amount": 0.15})
+    # con số + vật thể mở màn
+    E.append({"type": "mapprop", "img": hook.get("img"), "icon": hook.get("icon", "banknote"), "size": 470,
+              "lon": place["lon"], "lat": place["lat"], "x0": W / 2, "y0": 760, "at": 0.05,
+              "fly_at": zoom_at, "_fly_auto": 0.3, "fly_scale": 0.36, "color": hook.get("color", "lime")})
+    if hook.get("value"):
+        E.append({"type": "title", "text": "[g]" + str(hook["value"]) + "[/g]", "y": 1110, "size": 104,
+                  "at": 0.15, "out": zoom_at, "out_dur": 0.25})
+    if hook.get("label"):
+        E.append({"type": "title", "text": str(hook["label"]), "y": 1240, "size": 46, "font": "semi_i",
+                  "anim": "rise", "at": 0.5, "out": zoom_at, "out_dur": 0.25})
+    E.append({"type": "pin", "lon": place["lon"], "lat": place["lat"], "label": place.get("name", ""),
+              "at": {"auto": 0.4}, "_auto": 0.4})
+    for i, m in enumerate(marks):
+        cue = {"auto": 0.5 + 0.12 * i}
+        colr = m.get("color", "red" if m.get("badge") else "white")
+        E.append({"type": "mapline", "a": [place["lon"], place["lat"]], "b": [m["lon"], m["lat"]], "color": colr,
+                  "at": cue, "_auto": 0.5 + 0.12 * i, "dur": 0.7})
+        E.append({"type": "mapprop", "img": m.get("img"), "icon": m.get("icon", "map-pin"), "size": 300,
+                  "lon": m["lon"], "lat": m["lat"], "label": m.get("name", ""), "badge": m.get("badge"),
+                  "color": colr if colr != "white" else "lime", "scale": 0.8,
+                  "at": {"auto": 0.56 + 0.12 * i}, "_auto": 0.56 + 0.12 * i})
+    E.append({"type": "mapframe", "pts": [[p["lon"], p["lat"]] for p in pts], "color": "lime",
+              "pad": 170 if marks else 230, "at": {"auto": 0.8}, "_auto": 0.8})
+    cap = spec.get("caption") or spec.get("sub")
+    if cap:
+        E.append({"type": "title", "text": cap, "y": 1580, "size": 64, "at": {"auto": 0.78}, "_auto": 0.78})
+    if title and not hook:
+        T(title, 330, spec.get("size", 74), out="end")
 
 
 # ------------------------------------------------------------------ dựng

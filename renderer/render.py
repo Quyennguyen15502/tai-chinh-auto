@@ -521,12 +521,20 @@ def build_video(job, work):
     if script.get("style") == "motion":   # mẫu motion graphics kiểu Tình Báo Thị Trường
         import motion
         print("Mẫu video: tinh_bao (motion)")
+        try:
+            import evidence
+            prop_keys = evidence.add_props(script)
+        except Exception as e:
+            print("Bỏ qua vật thể 3D:", e)
+            prop_keys = []
         images, ai_keys = motion.collect_images(script, work, gen=ai_image if AI_API_KEY else None,
                                                 pexels=stock_image if (PEXELS_KEY or PIXABAY_KEY) else None)
         try:                                   # tư liệu thật: chụp báo gốc + cắt nền ảnh người
             import evidence
             evidence.news_shots(script, work)
             for k, v in evidence.cutouts(script, images, work).items():
+                images[k + "__cut"] = v
+            for k, v in evidence.prop_cutouts(prop_keys, images, work).items():
                 images[k + "__cut"] = v
         except Exception as e:
             print("Bỏ qua tư liệu thật:", e)
