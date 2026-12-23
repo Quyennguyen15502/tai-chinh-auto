@@ -1834,7 +1834,10 @@ class News(El):
                 left -= L
                 if L <= 1:
                     break
-                ya, yb, xa, xb = int(y0), int(y1), int(x0), int(x0 + L)
+                ya, yb = max(0, int(y0)), min(a.shape[0], int(y1))
+                xa, xb = max(0, int(x0)), min(a.shape[1], int(x0 + L))
+                if yb - ya < 2 or xb - xa < 2:
+                    continue
                 roi = a[ya:yb, xa:xb, :3]
                 hl = np.empty_like(roi)
                 hl[:] = (190, 255, 60)
@@ -1863,6 +1866,19 @@ class News(El):
         return a
 
     def draw(self, f, t, cam):
+        try:
+            return self._draw(f, t, cam)
+        except Exception as e:                # ảnh báo lỗi -> dùng thẻ báo vẽ tay, không để khung trống
+            if self.shot is None:
+                raise
+            print("  ! ảnh chụp báo lỗi khi vẽ, chuyển sang thẻ vẽ tay:", e)
+            self.shot, self.done = None, None
+            self.card, self.text, self.boxes = news_layers(self.s.get("source", ""), self.s.get("date", ""),
+                                                          self.s.get("headline") or "", 900, self.s.get("note", ""))
+            self.rot = float(self.s.get("rot", 0))
+            return self._draw(f, t, cam)
+
+    def _draw(self, f, t, cam):
         lf = self.life(t)
         if not lf:
             return
