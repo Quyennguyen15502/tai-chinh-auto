@@ -4230,7 +4230,7 @@ def expand_maphook(spec, s, E, T, title, _cue):
     # con số + vật thể mở màn
     E.append({"type": "mapprop", "img": hook.get("img"), "icon": hook.get("icon", "banknote"), "size": 470,
               "lon": place["lon"], "lat": place["lat"], "x0": W / 2, "y0": 760, "at": 0.05,
-              "fly_at": zoom_at, "_fly_auto": 0.3, "fly_scale": 0.36, "color": hook.get("color", "lime")})
+              "fly_at": zoom_at, "_fly_auto": 0.3, "fly_scale": 0.55, "color": hook.get("color", "lime")})
     if hook.get("value"):
         E.append({"type": "title", "text": "[g]" + str(hook["value"]) + "[/g]", "y": 1110, "size": 104,
                   "at": 0.15, "out": zoom_at, "out_dur": 0.25})
@@ -4244,9 +4244,9 @@ def expand_maphook(spec, s, E, T, title, _cue):
         colr = m.get("color", "red" if m.get("badge") else "white")
         E.append({"type": "mapline", "a": [place["lon"], place["lat"]], "b": [m["lon"], m["lat"]], "color": colr,
                   "at": cue, "_auto": 0.5 + 0.12 * i, "dur": 0.7})
-        E.append({"type": "mapprop", "img": m.get("img"), "icon": m.get("icon", "map-pin"), "size": 300,
+        E.append({"type": "mapprop", "img": m.get("img"), "icon": m.get("icon", "map-pin"), "size": 400,
                   "lon": m["lon"], "lat": m["lat"], "label": m.get("name", ""), "badge": m.get("badge"),
-                  "color": colr if colr != "white" else "lime", "scale": 0.8,
+                  "color": colr if colr != "white" else "lime", "scale": 0.9,
                   "at": {"auto": 0.56 + 0.12 * i}, "_auto": 0.56 + 0.12 * i})
     E.append({"type": "mapframe", "pts": [[p["lon"], p["lat"]] for p in pts], "color": "lime",
               "pad": 170 if marks else 230, "at": {"auto": 0.8}, "_auto": 0.8})
