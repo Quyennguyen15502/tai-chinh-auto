@@ -2172,13 +2172,16 @@ def _expand(spec):
             T(title, 520, spec.get("size", 66), out="end")
         if num(spec.get("value")) is None:
             raise ValueError("number thiếu số")
+        _nlen = len(str(spec.get("prefix", "")) + str(spec.get("value")) + str(spec.get("suffix", "")))
+        _nsize = int(min(230, max(110, 1500 / max(1, _nlen) * 1.25)))     # số dài thì thu nhỏ cho vừa 1 dòng
         E.append({"type": "number", "value": num(spec["value"]), "dec": spec.get("dec", 0), "prefix": spec.get("prefix", ""),
-                  "suffix": spec.get("suffix", ""), "y": 880, "size": spec.get("value_size", 230),
+                  "suffix": spec.get("suffix", ""), "y": 880, "size": spec.get("value_size", _nsize),
                   "color": spec.get("color", "lime"), "label": spec.get("label"), "label_size": 54,
                   **_cue({"cue": spec.get("cue")}, 0, 2, 0.15, 0.5)})
         if spec.get("sub"):
-            E.append({"type": "title", "text": spec["sub"], "y": 1250, "size": 104, "anim": "pop",
-                      **_cue({"cue": spec.get("sub_cue")}, 1, 2, 0.15, 0.6)})
+            _sl = len(re.sub(r"\[/?\w+\]", "", str(spec["sub"])))
+            E.append({"type": "title", "text": spec["sub"], "y": 1250, "size": 104 if _sl <= 12 else (78 if _sl <= 22 else 60),
+                      "anim": "pop", **_cue({"cue": spec.get("sub_cue")}, 1, 2, 0.15, 0.6)})
         if spec.get("flags"):
             for i, fk in enumerate(spec["flags"][:2]):
                 E.append({"type": "flag", "kind": fk, "x": 400 + 280 * i, "y": 1500, "w": 170, "at": 0.5 + 0.15 * i})
@@ -2190,6 +2193,10 @@ def _expand(spec):
         items = [dict(it, value=num(it.get("value"))) for it in spec["items"] if num(it.get("value")) is not None]
         if not items:
             raise ValueError("bars không có số hợp lệ")
+        if len(items) == 1:                          # 1 cột trông trống trải -> dùng số lớn
+            it = items[0]
+            return _expand(dict(spec, kind="number", value=it["value"], suffix=spec.get("unit", "%"),
+                                label=it.get("label", ""), items=None))
         n = len(items)
         its = []
         for i, it in enumerate(items):
@@ -2340,7 +2347,7 @@ class Beat:
         if isinstance(at, (int, float)):
             return float(at)
         if isinstance(at, dict):
-            return LEAD + self.speech * float(at.get("auto", 0.3))
+            return LEAD + self.speech * min(float(at.get("auto", 0.3)), 0.92)
         if at in (None, "start"):
             return 0.0
         if at == "end":
@@ -2353,7 +2360,7 @@ class Beat:
             if key and all(i + j < len(ws) and ws[i + j].startswith(key[j]) for j in range(len(key))):
                 hits += 1
                 if hits == int(nth or 1):
-                    return LEAD + self.words[i][0]
+                    return LEAD + min(self.words[i][0], self.speech * 0.55)   # không để khung trống quá lâu
         if auto is not None:
             return LEAD + self.speech * float(auto)
         print(f"  ! không thấy từ khoá '{at}' trong beat {self.i + 1}")
@@ -2649,6 +2656,32 @@ def num(v):
 
 
 VN_ROUTE = ({"name": "Hà Nội", "lon": 105.85, "lat": 21.03}, {"name": "TP.HCM", "lon": 106.70, "lat": 10.78})
+
+
+def trim_story(story, max_words=590):
+    """Kịch bản quá dài (> ~2 phút): bỏ bớt các cảnh phụ ở giữa (headline/ảnh/so sánh/danh sách), giữ mở đầu, kết, bản đồ, báo, sơ đồ."""
+    import copy
+    beats = story.get("beats") or []
+    wc = lambda b: len(str(b.get("narration", "")).split())
+    total = sum(wc(b) for b in beats)
+    if total <= max_words + 20:
+        return story
+    s = copy.deepcopy(story)
+    bs = s["beats"]
+    filler = ("headline", "photos", "compare", "list", "flow", "number", "bars")
+    cand = [i for i in range(3, len(bs) - 2) if bs[i].get("kind") in filler]
+    order = sorted(cand, key=lambda i: (["headline", "photos", "list", "compare", "flow", "bars", "number"].index(bs[i]["kind"]), -i))
+    drop = set()
+    for i in order:
+        if total <= max_words:
+            break
+        if bs[i].get("chapter") and i + 1 < len(bs):
+            bs[i + 1]["chapter"] = True
+        drop.add(i)
+        total -= wc(bs[i])
+    s["beats"] = [b for i, b in enumerate(bs) if i not in drop]
+    print(f"Rút gọn kịch bản: bỏ {len(drop)} cảnh phụ, còn {total} chữ (~2 phút)")
+    return s
 
 
 def ensure_map_intro(story):
@@ -4474,7 +4507,7 @@ def prepare(story, work, images, use_tts=True):
 def build(story, work, images, out_path, use_tts=True, workers=2, ai_keys=()):
     ensure_fonts()
     apply_theme(1)   # chỉ dùng kiểu edit gốc "Tình Báo" (bản đồ vệ tinh)
-    story = ensure_map_intro(story)
+    story = ensure_map_intro(trim_story(story))
     import datetime as _dt
     OV.update(channel=story.get("channel_name") or "Quyền Xây Dòng Tiền", series=story.get("series") or "",
               date=(_dt.datetime.utcnow() + _dt.timedelta(hours=7)).strftime("%d.%m.%Y"))
