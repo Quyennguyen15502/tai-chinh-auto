@@ -4183,78 +4183,133 @@ class Tilt(El):
 ELEMENTS.update({"mapprop": MapProp, "mapline": MapLine, "mapframe": MapFrame, "tilt": Tilt})
 
 
+class HeroSticker(El):
+    """Nhân vật/vật thể chính kiểu kênh mẫu: TO, ở giữa màn hình, viền trắng sticker; bản đồ lao xuống phía sau."""
+
+    def __init__(self, spec, beat):
+        super().__init__(spec, beat)
+        size = int(spec.get("size", 560))
+        key = spec.get("img")
+        cut = beat.images.get(str(key) + "__cut") if key else None
+        if cut and Path(cut).exists():
+            im = _sticker(cut, size, gray=False, stroke=12)
+        else:
+            im = prop_fallback(spec.get("icon", "banknote"), int(size * 0.75), spec.get("color", "lime"))
+        self.spr = Sprite(pil_to_np(im))
+        self.top = text_sprite(spec["top"], size=60, kind="black", color="white", shadow=True) if spec.get("top") else None
+        self.badge = None
+        if spec.get("badge"):
+            b = Image.new("RGBA", (170, 170), (0, 0, 0, 0))
+            ImageDraw.Draw(b).ellipse((6, 6, 164, 164), fill=col(spec.get("badge_color", "red")) + (240,))
+            t_ = text_sprite(str(spec["badge"]), size=60, kind="black", color="white").a
+            b.alpha_composite(Image.fromarray(t_), (85 - t_.shape[1] // 2, 85 - t_.shape[0] // 2))
+            self.badge = pil_to_np(b)
+        self.keys = []                                # [(t, x, y, scale, thời_lượng)]
+        ka = spec.get("keys_auto")
+        if ka:
+            self.keys = [(beat.when({"auto": ka[0]}), W / 2, float(ka[1]), float(ka[2]), 0.6)]
+        self.top_at = beat.when(spec["top_at"], 0.4) if spec.get("top_at") is not None else None
+
+    def sfx(self):
+        out = [(self.t0, "pop")]
+        if self.badge is not None:
+            out.append((self.t0 + 0.6, "stamp"))
+        return out
+
+    def pose(self, t):
+        x, y, sc = float(self.s.get("x", W / 2)), float(self.s.get("y", 860)), 1.0
+        for (tk, kx, ky, ks, dur) in self.keys:
+            u = e_io(clamp((t - tk) / dur))
+            if u <= 0:
+                break
+            x, y, sc = lerp(x, kx, u), lerp(y, ky, u), lerp(sc, ks, u)
+        return x, y, sc
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        x, y, sc = self.pose(t)
+        k = e_back(clamp(pin / 0.45), 1.7)
+        bob = 5 * math.sin(t * 2.0)
+        blit(f, self.spr.a, x, y + bob, sc * k, clamp(pin / 0.1) * (1 - pout), spr=self.spr)
+        hh, ww = self.spr.a.shape[0] * sc * k, self.spr.a.shape[1] * sc * k
+        if self.top is not None and self.top_at is not None and t >= self.top_at:
+            a = clamp((t - self.top_at) / 0.3)
+            blit(f, self.top.a, x, y - hh * 0.5 - 38 + 20 * (1 - a), 1.0, a * (1 - pout), spr=self.top)
+        if self.badge is not None and pin > 0.6:
+            kb = e_back(clamp((pin - 0.6) / 0.35), 2.2)
+            blit(f, self.badge, x - ww * 0.38, y - hh * 0.3, 0.85 * kb, 1 - pout)
+
+
+ELEMENTS.update({"hero": HeroSticker})
+
+
 def expand_maphook(spec, s, E, T, title, _cue):
-    """Cảnh hook bản đồ: con số + vật thể 3D -> lao camera vào nơi xảy ra -> nhân vật/đối tượng bật lên -> khung chốt."""
+    """Hook bản đồ kiểu kênh mẫu (Tình Báo Thị Trường / Người Quan Sát):
+    câu mở + đường biên tự vẽ -> nhân vật/vật thể TO giữa màn hình + con số chữ lớn -> bản đồ lao xuống nơi xảy ra
+    phía sau -> đối tượng thứ hai xếp dưới (huy hiệu so sánh) hoặc hàng chục ghim đỏ."""
     def P(v):
         if isinstance(v, dict) and num(v.get("lon")) is not None and num(v.get("lat")) is not None:
             return dict(v, lon=num(v["lon"]), lat=num(v["lat"]))
         return None
     place = P(spec.get("place")) or P(spec.get("to")) or {"name": "Hà Nội", "lon": 105.85, "lat": 21.03}
     hook = spec.get("hook") if isinstance(spec.get("hook"), dict) else {}
-    marks = [m for m in (P(m) for m in (spec.get("markers") or [])[:3]) if m]
+    marks = [m for m in (P(m) for m in (spec.get("markers") or [])[:2]) if m]
+    pins = spec.get("pins") if isinstance(spec.get("pins"), dict) else None
     in_vn = 101.5 <= lon360(place["lon"]) <= 110.5 and 8.0 <= place["lat"] <= 24.0
     hl = spec.get("highlight") or (["VNM"] if in_vn else [])
-    wide = {"lon": 106.6, "lat": 15.8, "z": 7.5} if in_vn else {"lon": place["lon"], "lat": place["lat"], "z": 6.5}
-    # khung cuối gói trọn nơi xảy ra + các đối tượng
-    pts = [place] + marks
-    mx = [float(merc(lon360(p["lon"]), p["lat"])[0]) for p in pts]
-    my = [float(merc(lon360(p["lon"]), p["lat"])[1]) for p in pts]
-    span = max(max(mx) - min(mx), (max(my) - min(my)) * 0.62, 1e-3)
-    z_end = clamp((W * 0.58) / span, 20, float(spec.get("z_end", 1100)))
-    # đối tượng quá sát nhau trên màn hình: dàn ra hai bên cho dễ nhìn (giữ đúng hướng tương đối)
-    px_, py_ = mx[0], my[0]
-    dirs = [(-0.75, 0.65), (0.75, 0.65), (0.0, -0.9)]
-    for i, m in enumerate(marks):
-        dx, dy = (mx[i + 1] - px_) * z_end, (my[i + 1] - py_) * z_end
-        d = math.hypot(dx, dy)
-        if d < 330:
-            ux, uy = (dx / d, dy / d) if d > 20 else dirs[i % 3]
-            if abs(ux) < 0.35:
-                ux = dirs[i % 3][0] or ux
-            nx, ny = px_ + ux * 330 / z_end, py_ + uy * 330 / z_end
-            mx[i + 1], my[i + 1] = nx, ny
-            m["lon"] = nx if nx <= 180 else nx - 360
-            m["lat"] = math.degrees(2 * math.atan(math.exp(math.radians(-ny))) - math.pi / 2)
-    cx, cy = (max(mx) + min(mx)) / 2, (max(my) + min(my)) / 2
-    lat_c = math.degrees(2 * math.atan(math.exp(math.radians(-cy))) - math.pi / 2)
-    end = {"lon": cx if cx <= 180 else cx - 360, "lat": lat_c}
-    zoom_at = {"auto": 0.3}
-    s["bg"] = {"type": "map", "highlight": hl, "rot": spec.get("rot", [-6.0, -2.0]), "flag_fill": True,
-               "outline_at": {"auto": 0.02}, "camera": [
+    wide = {"lon": 106.2, "lat": 16.0, "z": 9.0} if in_vn else {"lon": place["lon"], "lat": place["lat"], "z": 7.0}
+    z_city = float(spec.get("z_end", 900))
+    crash = {"auto": 0.28}
+    s["bg"] = {"type": "map", "highlight": hl, "rot": spec.get("rot", [-4.0, -1.0]), "flag_fill": True,
+               "outline_at": {"auto": 0.01}, "camera": [
                    {"at": 0, "lon": wide["lon"], "lat": wide["lat"], "z": wide["z"]},
-                   {"at": zoom_at, "_auto": 0.3, "lon": place["lon"], "lat": place["lat"],
-                    "z": min(z_end, 160) if z_end > 160 else z_end * 0.8, "move": 0.7},
-                   {"at": {"auto": 0.42}, "_auto": 0.42, "lon": end["lon"], "lat": end["lat"], "z": z_end, "move": 0.8}]}
-    s["min_dur"] = 4.2
-    E.append({"type": "tilt", "at": zoom_at, "_auto": 0.3, "dur": 1.4, "amount": 0.15})
-    # con số + vật thể mở màn
-    E.append({"type": "mapprop", "img": hook.get("img"), "icon": hook.get("icon", "banknote"), "size": 470,
-              "lon": place["lon"], "lat": place["lat"], "x0": W / 2, "y0": 760, "at": 0.05,
-              "fly_at": zoom_at, "_fly_auto": 0.3, "fly_scale": 0.55, "color": hook.get("color", "lime")})
+                   {"at": crash, "_auto": 0.28, "lon": place["lon"], "lat": place["lat"], "z": 70, "move": 0.75},
+                   {"at": {"auto": 0.45}, "_auto": 0.45, "lon": place["lon"], "lat": place["lat"], "z": z_city * 0.45,
+                    "move": 1.0},
+                   {"at": {"auto": 0.8}, "_auto": 0.8, "lon": place["lon"], "lat": place["lat"], "z": z_city, "move": 1.4}]}
+    s["min_dur"] = 4.5
+    E.append({"type": "tilt", "at": crash, "_auto": 0.28, "dur": 1.2, "amount": 0.14})
+    intro = str(hook.get("intro") or "").strip()
+    if intro:                                         # "HÃY TƯỞNG TƯỢNG" / "THÁNG 7/2025"
+        E.append({"type": "title", "text": intro if "[" in intro else "[g]" + intro + "[/g]", "y": 860, "size": 112, "at": 0.0, "out": {"auto": 0.16},
+                  "_out_auto": 0.16, "out_dur": 0.2})
+    hero_at = {"auto": 0.17} if intro else {"auto": 0.03}
+    second = bool(marks)
+    keys = []
+    if second:                                        # có đối tượng thứ hai: nhân vật chính lùi lên trên
+        keys = [(None, W / 2, 640, 0.72, 0.6)]
+    E.append({"type": "hero", "img": hook.get("img"), "icon": hook.get("icon", "banknote"), "size": 600,
+              "x": W / 2, "y": 860, "at": hero_at, "_auto": 0.17 if intro else 0.03, "top": place.get("name", ""),
+              "top_at": {"auto": 0.5}, "keys_auto": [0.55, 640, 0.72] if second else None,
+              "color": hook.get("color", "lime")})
     if hook.get("value"):
-        E.append({"type": "title", "text": "[g]" + str(hook["value"]) + "[/g]", "y": 1110, "size": 104,
-                  "at": 0.15, "out": zoom_at, "out_dur": 0.25})
+        E.append({"type": "title", "text": "[g]" + str(hook["value"]) + "[/g]", "y": 1270, "size": 112,
+                  "at": {"auto": 0.25 if intro else 0.1}, "out": {"auto": 0.55} if second else "end", "out_dur": 0.25})
     if hook.get("label"):
-        E.append({"type": "title", "text": str(hook["label"]), "y": 1240, "size": 46, "font": "semi_i",
-                  "anim": "rise", "at": 0.5, "out": zoom_at, "out_dur": 0.25})
-    E.append({"type": "pin", "lon": place["lon"], "lat": place["lat"], "label": place.get("name", ""),
-              "at": {"auto": 0.4}, "_auto": 0.4})
+        E.append({"type": "title", "text": str(hook["label"]), "y": 1395, "size": 52, "anim": "rise",
+                  "at": {"auto": 0.3 if intro else 0.15}, "out": {"auto": 0.55} if second else "end", "out_dur": 0.25})
     for i, m in enumerate(marks):
-        cue = {"auto": 0.5 + 0.12 * i}
-        colr = m.get("color", "red" if m.get("badge") else "white")
-        E.append({"type": "mapline", "a": [place["lon"], place["lat"]], "b": [m["lon"], m["lat"]], "color": colr,
-                  "at": cue, "_auto": 0.5 + 0.12 * i, "dur": 0.7})
-        E.append({"type": "mapprop", "img": m.get("img"), "icon": m.get("icon", "map-pin"), "size": 400,
-                  "lon": m["lon"], "lat": m["lat"], "label": m.get("name", ""), "badge": m.get("badge"),
-                  "color": colr if colr != "white" else "lime", "scale": 0.9,
-                  "at": {"auto": 0.56 + 0.12 * i}, "_auto": 0.56 + 0.12 * i})
-    E.append({"type": "mapframe", "pts": [[p["lon"], p["lat"]] for p in pts], "color": "lime",
-              "pad": 170 if marks else 230, "at": {"auto": 0.8}, "_auto": 0.8})
-    cap = spec.get("caption") or spec.get("sub")
-    if cap:
-        E.append({"type": "title", "text": cap, "y": 1580, "size": 64, "at": {"auto": 0.78}, "_auto": 0.78})
-    if title and not hook:
-        T(title, 330, spec.get("size", 74), out="end")
+        at = 0.6 + 0.12 * i
+        x = W / 2 if len(marks) == 1 else (300 if i == 0 else 780)
+        E.append({"type": "hero", "img": m.get("img"), "icon": m.get("icon", "map-pin"), "size": 440 if len(marks) == 1 else 360,
+                  "x": x, "y": 1300, "at": {"auto": at}, "_auto": at, "badge": m.get("badge"),
+                  "color": m.get("color", "red")})
+        if m.get("name"):
+            E.append({"type": "title", "text": str(m["name"]), "y": 1560, "size": 46, "x": x,
+                      "at": {"auto": at + 0.05}, "_auto": at + 0.05})
+    if pins:
+        E.append({"type": "cluster", "lon": place["lon"], "lat": place["lat"], "n": int(num(pins.get("n")) or 30),
+                  "spread": num(pins.get("spread")) or 0.08, "label": "", "color": "red",
+                  "at": {"auto": 0.5}, "_auto": 0.5})
+        if pins.get("label"):
+            E.append({"type": "title", "text": str(pins["label"]), "y": 1560, "size": 70, "at": {"auto": 0.6},
+                      "_auto": 0.6})
+    cap = spec.get("caption")
+    if cap and not marks and not pins:
+        E.append({"type": "title", "text": cap, "y": 1580, "size": 64, "at": {"auto": 0.7}, "_auto": 0.7})
 
 
 # ------------------------------------------------------------------ dựng
