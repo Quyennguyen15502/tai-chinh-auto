@@ -1150,6 +1150,20 @@ def _grade_sat(img):
     return cv2.convertScaleAbs(img, alpha=0.92, beta=4)
 
 
+def fix_place(p):
+    """AI hay ghi nơi xảy ra là cả 'Việt Nam' -> đổi về Hà Nội (thủ đô) để camera có chỗ lao vào."""
+    if not isinstance(p, dict):
+        return p
+    nm = str(p.get("name", "")).strip().lower()
+    lo, la = num(p.get("lon")), num(p.get("lat"))
+    generic = nm in ("việt nam", "viet nam", "vietnam", "vn", "cả nước", "toàn quốc")
+    if lo is not None and la is not None and abs(la - 16) < 1.2 and abs(lo - 108) < 1.2:
+        generic = True
+    if generic:
+        return {"name": "HÀ NỘI", "lon": 105.8542, "lat": 21.0285}
+    return p
+
+
 def fetch_detail(story):
     """Tải ảnh vệ tinh nét cao quanh điểm 'lặn' của mỗi cảnh bản đồ (kiểu Google Earth bổ nhào xuống phố)."""
     url, credit = tile_url()
@@ -1171,7 +1185,7 @@ def fetch_detail(story):
         if b.get("kind") != "map" or b.get("dive") is False:
             continue
         p = b.get("dive") if isinstance(b.get("dive"), dict) else None
-        p = p or b.get("place") or b.get("to") or {"lon": 106.70, "lat": 10.78}
+        p = p or fix_place(b.get("place")) or b.get("to") or {"lon": 106.70, "lat": 10.78}
         lon, lat = num(p.get("lon")), num(p.get("lat"))
         if lon is None or lat is None:
             continue
@@ -4254,7 +4268,7 @@ def expand_maphook(spec, s, E, T, title, _cue):
         if isinstance(v, dict) and num(v.get("lon")) is not None and num(v.get("lat")) is not None:
             return dict(v, lon=num(v["lon"]), lat=num(v["lat"]))
         return None
-    place = P(spec.get("place")) or P(spec.get("to")) or {"name": "Hà Nội", "lon": 105.85, "lat": 21.03}
+    place = P(fix_place(spec.get("place"))) or P(spec.get("to")) or {"name": "Hà Nội", "lon": 105.85, "lat": 21.03}
     hook = spec.get("hook") if isinstance(spec.get("hook"), dict) else {}
     marks = [m for m in (P(m) for m in (spec.get("markers") or [])[:2]) if m]
     pins = spec.get("pins") if isinstance(spec.get("pins"), dict) else None
