@@ -163,6 +163,12 @@ def add_props(script):
         items += [m for m in (b.get("markers") or [])[:3] if isinstance(m, dict)]
         for j, it in enumerate(items):
             d = str(it.get("prop") or "").strip()
+            if not d:                        # kịch bản quên mô tả vật thể: suy từ nhãn/tên điểm
+                base = it.get("label") or it.get("name") or it.get("badge") or ""
+                if j == 0 and isinstance(b.get("hook"), dict):
+                    base = " ".join(str(x) for x in (b["hook"].get("label"), b["hook"].get("intro"),
+                                                     script.get("title")) if x)
+                d = f"an iconic object symbolizing: {str(base)[:120]}" if base else ""
             if not d or len(keys) >= 4:
                 continue
             k = f"_prop{bi}_{j}"

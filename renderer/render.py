@@ -1,3 +1,4 @@
+import time
 """
 Render video tài chính tự động từ kịch bản trong Supabase.
 
@@ -227,7 +228,7 @@ def vision_pick(desc, thumbs):
     return None
 
 
-def stock_image(keyword, out, desc=None):
+def stock_image(keyword, out, desc=None, force=False):
     """Ảnh thật: lấy ứng viên từ Pexels/Pixabay, AI thị giác chọn ảnh đúng chủ đề; không hợp -> để AI vẽ."""
     cands = stock_candidates(keyword)
     cands = [c for c in cands if c["id"] not in USED_IDS][:6]
@@ -241,7 +242,10 @@ def stock_image(keyword, out, desc=None):
             thumbs.append(b"")
     ok = [(c, t) for c, t in zip(cands, thumbs) if len(t) > 1000]
     print(f"  ứng viên ảnh '{keyword}': {len(cands)}, tải được {len(ok)}")
-    pick = vision_pick(desc or keyword, [t for _, t in ok]) if ok else None
+    if force and ok:                         # AI vẽ không được: lấy ảnh kho đầu tiên còn hơn để trống
+        pick = 0
+    else:
+        pick = vision_pick(desc or keyword, [t for _, t in ok]) if ok else None
     if pick == -1:
         print(f"  ảnh kho lạc đề, bỏ: {keyword}")
         return False
@@ -308,29 +312,32 @@ def pexels_image(keyword, out):
 
 
 def ai_image(prompt, out):
-    """Tạo ảnh nền bằng model AI (API kiểu OpenAI /images/generations)."""
+    """Tạo ảnh nền bằng model AI (API kiểu OpenAI /images/generations). Thử lại 1 vòng nếu lỗi."""
     if not AI_API_KEY or not prompt:
         return False
     import base64
-    for model in AI_IMAGE_MODELS:
-        try:
-            r = requests.post(f"{AI_BASE_URL}/images/generations",
-                              headers={"Authorization": f"Bearer {AI_API_KEY}"},
-                              json={"model": model, "prompt": prompt + IMG_STYLE,
-                                    "size": "1024x1536", "n": 1}, timeout=240)
-            d = (r.json().get("data") or [{}])[0]
-            if d.get("b64_json"):
-                out.write_bytes(base64.b64decode(d["b64_json"]))
-            elif d.get("url"):
-                out.write_bytes(requests.get(d["url"], timeout=120).content)
-            else:
-                print(f"Ảnh AI ({model}) lỗi:", r.status_code, r.text[:200])
-                continue
-            Image.open(out).verify()
-            print(f"  ảnh AI: {model}")
-            return True
-        except Exception as e:
-            print(f"Ảnh AI ({model}) lỗi:", e)
+    for attempt in range(2):
+        if attempt:
+            time.sleep(8)
+        for model in AI_IMAGE_MODELS:
+            try:
+                r = requests.post(f"{AI_BASE_URL}/images/generations",
+                                  headers={"Authorization": f"Bearer {AI_API_KEY}"},
+                                  json={"model": model, "prompt": prompt + IMG_STYLE,
+                                        "size": "1024x1536", "n": 1}, timeout=240)
+                d = (r.json().get("data") or [{}])[0]
+                if d.get("b64_json"):
+                    out.write_bytes(base64.b64decode(d["b64_json"]))
+                elif d.get("url"):
+                    out.write_bytes(requests.get(d["url"], timeout=120).content)
+                else:
+                    print(f"Ảnh AI ({model}) lỗi:", r.status_code, r.text[:200])
+                    continue
+                Image.open(out).verify()
+                print(f"  ảnh AI: {model}")
+                return True
+            except Exception as e:
+                print(f"Ảnh AI ({model}) lỗi:", e)
     return False
 
 

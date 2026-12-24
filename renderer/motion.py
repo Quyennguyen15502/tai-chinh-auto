@@ -637,8 +637,7 @@ class Photo(El):
         super().__init__(spec, beat)
         path = beat.images.get(spec.get("img"))
         if not path or not Path(path).exists():
-            path = beat.work / f"ph_{spec.get('img')}.png"
-            placeholder_image(path, spec.get("img", "?"), hash(spec.get("img")) % 99)
+            raise ValueError(f"thiếu ảnh {spec.get('img')}")   # không vẽ ô màu trống, bỏ phần tử
         self.spr = photo_sprite(path, ival(spec.get("w"), 600), ival(spec.get("h"), 420),
                                 spec.get("caption", ""), spec.get("cap_color", "lime"))
         if spec.get("img") in getattr(beat, "ai_keys", ()):  # minh bạch: ảnh do AI tạo
@@ -2374,7 +2373,12 @@ class Beat:
         self.cams = sorted([(self.when(c.get("at", 0), c.get("_auto")), float(c.get("x", W / 2)), float(c.get("y", H / 2)),
                              float(c.get("z", 1)), float(c.get("move", 0.6))) for c in cams])
         self.drift = float(spec.get("drift", 0.035))
-        self.els = [ELEMENTS[e["type"]](e, self) for e in spec.get("elements", [])]
+        self.els = []
+        for e in spec.get("elements", []):
+            try:
+                self.els.append(ELEMENTS[e["type"]](e, self))
+            except Exception as ex:          # một phần tử lỗi (thiếu ảnh...) thì bỏ, không hỏng cả cảnh
+                print(f"  bỏ phần tử {e.get('type')} ở beat {getattr(self, 'i', '?')}: {ex}")
         self.shakes = [el.t0 for el in self.els if isinstance(el, Stamp)]
 
     def when(self, at, auto=None):
@@ -4409,6 +4413,10 @@ def make_beats(story, infos, images, ai_keys, work):
     specs = [dict(b) for b in story["beats"]]
     used = {}
     for sp in specs:                         # một ảnh nền dùng tối đa 2 lần, tránh lặp hình
+        if sp.get("bg_img") and sp["bg_img"] not in images:
+            sp.pop("bg_img", None)           # ảnh nền không tải được -> nền lưới, không ô màu trống
+        if sp.get("kind") == "photos":       # bỏ ảnh thiếu để bố cục tự căn lại
+            sp["photos"] = [p for p in (sp.get("photos") or []) if isinstance(p, dict) and p.get("img") in images]
         k = sp.get("bg_img")
         if k:
             used[k] = used.get(k, 0) + 1
@@ -4663,6 +4671,13 @@ def collect_images(story, work, gen=None, pexels=None):
                 return k, p, "pexels"
         if spec.get("ai") and gen and gen(spec["ai"], p):
             return k, p, "ai"
+        kw = spec.get("pexels") or (None if str(k).startswith("_prop") else str(spec.get("ai") or "")[:60])
+        if kw and pexels:                    # AI vẽ lỗi: lấy ảnh kho gần đúng nhất
+            try:
+                if pexels(kw, p, desc=spec.get("ai") or kw, force=True):
+                    return k, p, "pexels"
+            except Exception as e:
+                print("Ảnh kho dự phòng lỗi:", k, e)
         return k, None, None
     with ThreadPoolExecutor(max_workers=3) as ex:
         for k, p, src in ex.map(job, items.items()):
