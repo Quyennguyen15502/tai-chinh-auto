@@ -5098,7 +5098,7 @@ def collect_images(story, work, gen=None, pexels=None):
                 return k, p, "pexels"
         if spec.get("ai") and gen and gen(spec["ai"], p):
             return k, p, "ai"
-        kw = spec.get("pexels") or (None if str(k).startswith("_prop") else str(spec.get("ai") or "")[:60])
+        kw = spec.get("pexels") or spec.get("fallback") or (None if str(k).startswith("_prop") else str(spec.get("ai") or "")[:60])
         if kw and pexels:                    # AI vẽ lỗi: lấy ảnh kho gần đúng nhất
             try:
                 if pexels(kw, p, desc=spec.get("ai") or kw, force=True):

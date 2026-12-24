@@ -532,14 +532,20 @@ def stock_videos(script, images, work, max_n=3):
         return 0
     beats = script.get("beats") or []
     specs = script.get("images") or {}
-    cand = []
+    pool = [v.get("pexels") for k, v in specs.items() if isinstance(v, dict) and v.get("pexels") and not str(k).startswith("_")]
+    cand, used_kw = [], set()
     for i, b in enumerate(beats):
-        if i < 2 or b.get("kind") not in ("headline", "photos", "number", "quote", "list", "compare", "chapter"):
+        if i < 2 or b.get("kind") not in ("headline", "photos", "number", "quote", "list", "compare", "chapter",
+                                          "dossier", "flow", "bars", "people"):
             continue
         sp = specs.get(b.get("bg_img")) if b.get("bg_img") else None
         kw = sp.get("pexels") if isinstance(sp, dict) else None
+        if not kw:                                   # cảnh không có ảnh nền: mượn từ khoá ảnh chưa dùng
+            kw = next((x for x in pool if x not in used_kw), None)
         if kw:
+            used_kw.add(kw)
             cand.append((i, kw))
+    print(f"  ứng viên video kho: {len(cand)}")
     if not cand:
         return 0
     step = max(1, len(cand) // max_n)

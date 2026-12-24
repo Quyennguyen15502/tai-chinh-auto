@@ -150,6 +150,14 @@ PROP_TMPL = ("3D isometric render of {d}, single object, centered, isolated on a
              "soft studio lighting, glossy realistic materials, slight top-down angle, no text, no logo, no people")
 
 
+def _kw(d):
+    """Mô tả vật thể -> từ khoá ảnh kho ngắn ('a sealed brown parcel box with tape' -> 'sealed brown parcel box isolated')."""
+    import re as _re
+    w = [x for x in _re.sub(r"[^a-zA-Z ]", " ", str(d)).split() if x.lower() not in
+         ("a", "an", "the", "of", "with", "and", "on", "in", "symbolizing", "iconic", "object", "single")]
+    return " ".join(w[:4] + ["isolated"]) if w else ""
+
+
 def add_props(script):
     """Thêm yêu cầu ảnh vật thể 3D cho cảnh hook bản đồ. Trả về danh sách khoá cần cắt nền."""
     keys = []
@@ -157,7 +165,7 @@ def add_props(script):
     for bi, b in enumerate(script.get("beats", [])):
         if b.get("kind") in ("disc", "stat") and b.get("prop") and len(keys) < 6:
             k = f"_prop{bi}_d"
-            imgs[k] = {"ai": PROP_TMPL.format(d=str(b["prop"])[:160])}
+            imgs[k] = {"ai": PROP_TMPL.format(d=str(b["prop"])[:160]), "fallback": _kw(b["prop"])}
             b["img"] = k
             keys.append(k)
             continue
@@ -178,7 +186,7 @@ def add_props(script):
             if not d or len(keys) >= 4:
                 continue
             k = f"_prop{bi}_{j}"
-            imgs[k] = {"ai": PROP_TMPL.format(d=d[:160])}
+            imgs[k] = {"ai": PROP_TMPL.format(d=d[:160]), "fallback": _kw(d)}
             it["img"] = k
             keys.append(k)
     return keys
