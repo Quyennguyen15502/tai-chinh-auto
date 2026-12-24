@@ -526,9 +526,42 @@ def render_scene(i, scene, total, channel, tpl, work):
 USED_VIDS = set()
 
 
+def _find_video(kw):
+    """Tìm 1 đoạn video kho (Pexels nếu có khoá, không thì Pixabay). Trả về (id, link mp4) hoặc None."""
+    if PEXELS_KEY:
+        try:
+            r = requests.get("https://api.pexels.com/videos/search", timeout=30, headers={"Authorization": PEXELS_KEY},
+                             params={"query": kw, "orientation": "portrait", "per_page": 6, "size": "medium"})
+            for v in r.json().get("videos", []):
+                if f"px{v.get('id')}" in USED_VIDS or not 4 <= (v.get("duration") or 0) <= 60:
+                    continue
+                fs = [f for f in v.get("video_files", []) if f.get("file_type") == "video/mp4"
+                      and 1000 <= (f.get("height") or 0) <= 2200]
+                fs.sort(key=lambda f: abs((f.get("height") or 0) - 1920))
+                if fs:
+                    return f"px{v['id']}", fs[0]["link"]
+        except Exception as e:
+            print("Pexels video lỗi:", e)
+    if PIXABAY_KEY:
+        try:
+            r = requests.get("https://pixabay.com/api/videos/", timeout=30,
+                             params={"key": PIXABAY_KEY, "q": kw[:90], "per_page": 8, "safesearch": "true"})
+            for v in r.json().get("hits", []):
+                if f"pb{v.get('id')}" in USED_VIDS or not 4 <= (v.get("duration") or 0) <= 60:
+                    continue
+                vs = v.get("videos") or {}
+                for q in ("large", "medium"):
+                    f = vs.get(q) or {}
+                    if f.get("url") and (f.get("height") or 0) >= 720:
+                        return f"pb{v['id']}", f["url"]
+        except Exception as e:
+            print("Pixabay video lỗi:", e)
+    return None
+
+
 def stock_videos(script, images, work, max_n=3):
     """Thỉnh thoảng chèn đoạn video thật (Pexels) làm nền cho vài cảnh chữ/ảnh để đỡ nhàm. Tách sẵn thành khung jpg."""
-    if not PEXELS_KEY:
+    if not (PEXELS_KEY or PIXABAY_KEY):
         return 0
     beats = script.get("beats") or []
     specs = script.get("images") or {}
@@ -553,23 +586,13 @@ def stock_videos(script, images, work, max_n=3):
     n = 0
     for i, kw in pick:
         try:
-            r = requests.get("https://api.pexels.com/videos/search", timeout=30, headers={"Authorization": PEXELS_KEY},
-                             params={"query": kw, "orientation": "portrait", "per_page": 6, "size": "medium"})
-            vids = [v for v in r.json().get("videos", []) if v.get("id") not in USED_VIDS and 4 <= (v.get("duration") or 0) <= 60]
-            best = None
-            for v in vids:
-                fs = [f for f in v.get("video_files", []) if f.get("file_type") == "video/mp4" and (f.get("height") or 0) >= 1000
-                      and (f.get("height") or 0) <= 2200]
-                fs.sort(key=lambda f: abs((f.get("height") or 0) - 1920))
-                if fs:
-                    best = (v, fs[0])
-                    break
+            best = _find_video(kw)
             if not best:
                 print(f"  không có video kho cho '{kw}'")
                 continue
-            v, f = best
+            vid, link = best
             mp4 = work / f"vid{i}.mp4"
-            mp4.write_bytes(requests.get(f["link"], timeout=120).content)
+            mp4.write_bytes(requests.get(link, timeout=120).content)
             d = work / f"vid{i}"
             d.mkdir(exist_ok=True)
             subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", "0.5", "-t", "7", "-i", str(mp4), "-vf",
@@ -580,9 +603,9 @@ def stock_videos(script, images, work, max_n=3):
             k = f"_vid{i}"
             images[k] = d
             beats[i]["bg_video"] = k
-            USED_VIDS.add(v.get("id"))
+            USED_VIDS.add(vid)
             n += 1
-            print(f"  video kho Pexels #{v.get('id')} cho cảnh {i + 1}: {kw}")
+            print(f"  video kho {vid} cho cảnh {i + 1}: {kw}")
         except Exception as e:
             print("Video kho lỗi:", kw, e)
     return n
