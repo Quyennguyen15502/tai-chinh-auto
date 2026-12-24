@@ -5155,8 +5155,14 @@ def collect_images(story, work, gen=None, pexels=None):
             return k, p, "ai"
         kw = spec.get("pexels") or spec.get("fallback") or (None if str(k).startswith("_prop") else str(spec.get("ai") or "")[:60])
         if kw and pexels:                    # AI vẽ lỗi: lấy ảnh kho gần đúng nhất
+            isprop = str(k).startswith("_prop")
             try:
-                if pexels(kw, p, desc=spec.get("ai") or kw, force=True):
+                if isprop:                   # vật thể hook: bắt buộc qua AI thị giác, không đạt thì dùng khối icon
+                    desc = ("ONE single clearly visible object on a plain or simple background, no people, no text: "
+                            + str(spec.get("fallback") or kw))
+                    if pexels(kw, p, desc=desc) or pexels(kw.replace(" isolated", ""), p, desc=desc):
+                        return k, p, "pexels"
+                elif pexels(kw, p, desc=spec.get("ai") or kw, force=True):
                     return k, p, "pexels"
             except Exception as e:
                 print("Ảnh kho dự phòng lỗi:", k, e)
