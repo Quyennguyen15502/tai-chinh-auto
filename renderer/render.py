@@ -40,7 +40,7 @@ VOICE = os.getenv("TTS_VOICE") or "vi-VN-HoaiMyNeural"   # hoặc vi-VN-NamMinhN
 RATE = os.getenv("TTS_RATE") or "+8%"
 AI_BASE_URL = (os.getenv("AI_BASE_URL") or "http://160.30.112.155:8317/v1").rstrip("/")
 AI_API_KEY = os.getenv("AI_API_KEY", "")
-AI_IMAGE_MODELS = [m.strip() for m in (os.getenv("AI_IMAGE_MODELS") or "gpt-image-2.6,gpt-image-2").split(",") if m.strip()]
+AI_IMAGE_MODELS = [m.strip() for m in (os.getenv("AI_IMAGE_MODELS") or "gpt-image-2.6,gpt-image-2.5,gpt-image-2,gemini-3.1-flash-image").split(",") if m.strip()]
 IMG_STYLE = (", vertical 9:16 composition, photorealistic editorial photo, cinematic lighting, "
              "shallow depth of field, no text, no letters, no numbers, no watermark, no logos")
 BRAND = os.getenv("BRAND_COLOR") or "#F5B700"          # màu mặc định nếu mẫu không có
@@ -194,7 +194,7 @@ def pixabay_image(keyword, out):
 
 
 USED_IDS = set()
-VISION_MODELS = [m.strip() for m in (os.getenv("AI_VISION_MODELS") or "gemini-3-flash,gemini-3.8-flash,gpt-6.2-astra").split(",") if m.strip()]
+VISION_MODELS = [m.strip() for m in (os.getenv("AI_VISION_MODELS") or "gemini-3-flash,gemini-3.8-flash,gemini-2.5-flash").split(",") if m.strip()]
 
 
 def vision_pick(desc, thumbs):
@@ -523,6 +523,66 @@ def render_scene(i, scene, total, channel, tpl, work):
     return out, speech, dur
 
 
+USED_VIDS = set()
+
+
+def stock_videos(script, images, work, max_n=3):
+    """Thỉnh thoảng chèn đoạn video thật (Pexels) làm nền cho vài cảnh chữ/ảnh để đỡ nhàm. Tách sẵn thành khung jpg."""
+    if not PEXELS_KEY:
+        return 0
+    beats = script.get("beats") or []
+    specs = script.get("images") or {}
+    cand = []
+    for i, b in enumerate(beats):
+        if i < 2 or b.get("kind") not in ("headline", "photos", "number", "quote", "list", "compare", "chapter"):
+            continue
+        sp = specs.get(b.get("bg_img")) if b.get("bg_img") else None
+        kw = sp.get("pexels") if isinstance(sp, dict) else None
+        if kw:
+            cand.append((i, kw))
+    if not cand:
+        return 0
+    step = max(1, len(cand) // max_n)
+    pick = cand[::step][:max_n]
+    n = 0
+    for i, kw in pick:
+        try:
+            r = requests.get("https://api.pexels.com/videos/search", timeout=30, headers={"Authorization": PEXELS_KEY},
+                             params={"query": kw, "orientation": "portrait", "per_page": 6, "size": "medium"})
+            vids = [v for v in r.json().get("videos", []) if v.get("id") not in USED_VIDS and 4 <= (v.get("duration") or 0) <= 60]
+            best = None
+            for v in vids:
+                fs = [f for f in v.get("video_files", []) if f.get("file_type") == "video/mp4" and (f.get("height") or 0) >= 1000
+                      and (f.get("height") or 0) <= 2200]
+                fs.sort(key=lambda f: abs((f.get("height") or 0) - 1920))
+                if fs:
+                    best = (v, fs[0])
+                    break
+            if not best:
+                print(f"  không có video kho cho '{kw}'")
+                continue
+            v, f = best
+            mp4 = work / f"vid{i}.mp4"
+            mp4.write_bytes(requests.get(f["link"], timeout=120).content)
+            d = work / f"vid{i}"
+            d.mkdir(exist_ok=True)
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", "0.5", "-t", "7", "-i", str(mp4), "-vf",
+                            "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30",
+                            "-q:v", "4", str(d / "f%04d.jpg")], check=True, timeout=300)
+            if len(list(d.glob("f*.jpg"))) < 10:
+                continue
+            k = f"_vid{i}"
+            images[k] = d
+            beats[i]["bg_video"] = k
+            USED_VIDS.add(v.get("id"))
+            n += 1
+            print(f"  video kho Pexels #{v.get('id')} cho cảnh {i + 1}: {kw}")
+        except Exception as e:
+            print("Video kho lỗi:", kw, e)
+    return n
+
+
+
 def build_video(job, work):
     script = job["script"]
     if script.get("style") == "motion":   # mẫu motion graphics kiểu Tình Báo Thị Trường
@@ -536,6 +596,10 @@ def build_video(job, work):
             prop_keys = []
         images, ai_keys = motion.collect_images(script, work, gen=ai_image if AI_API_KEY else None,
                                                 pexels=stock_image if (PEXELS_KEY or PIXABAY_KEY) else None)
+        try:                                   # thỉnh thoảng chèn video thật cho đỡ nhàm
+            print("Video kho:", stock_videos(script, images, work))
+        except Exception as e:
+            print("Bỏ qua video kho:", e)
         try:                                   # tư liệu thật: chụp báo gốc + cắt nền ảnh người
             import evidence
             evidence.news_shots(script, work)

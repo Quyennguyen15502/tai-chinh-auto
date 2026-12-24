@@ -469,13 +469,36 @@ class Background:
             else:
                 self.kind = "grid"
         self.soft = False
+        self.frames = None
+        if self.kind == "video":                  # đoạn video thật (Pexels) làm nền, đã tách sẵn thành khung jpg
+            d = images.get(spec.get("img"))
+            fs = sorted(Path(d).glob("f*.jpg")) if d and Path(d).is_dir() else []
+            if len(fs) >= 10:
+                self.frames, self._cache = fs, {}
+            else:
+                self.kind = "grid"
         if self.kind == "paper":                  # nền giấy kem / xanh xám (kiểu Người Quan Sát)
             self.kind, self.img, self.soft = "image", paper_image(spec.get("tone", "cream")), True
         if self.kind == "grid" and THEME.get("pattern", "grid") != "grid":
             self.kind, self.img = "image", pattern_image()
 
+    def _vframe(self, t):
+        i = int(t * FPS) % len(self.frames)
+        if i not in self._cache:
+            if len(self._cache) > 40:
+                self._cache.clear()
+            im = cv2.cvtColor(cv2.imread(str(self.frames[i])), cv2.COLOR_BGR2RGB)
+            if im.shape[1] != W or im.shape[0] != H:
+                im = cv2.resize(im, (W, H), interpolation=cv2.INTER_AREA)
+            g = cv2.cvtColor(cv2.cvtColor(im, cv2.COLOR_RGB2GRAY), cv2.COLOR_GRAY2RGB)
+            im = cv2.addWeighted(im, 0.7, g, 0.3, 0)
+            self._cache[i] = cv2.convertScaleAbs(im, alpha=max(self.dim, 0.55))
+        return self._cache[i]
+
     def render(self, t, dur, cam):
         cx, cy, z = cam
+        if self.kind == "video":
+            return cv2.multiply(self._vframe(t), vignette(), scale=1 / 255)
         if self.kind == "image":
             s = (1.0 + 0.07 * t / max(dur, 1)) * (0.92 + 0.08 * z)
             ih, iw = self.img.shape[:2]
@@ -1993,6 +2016,8 @@ def _cue(d, i, n, lo=0.12, hi=0.8):
 def _bg(spec, default=None):
     if spec.get("bg"):
         return spec["bg"]
+    if spec.get("bg_video"):
+        return {"type": "video", "img": spec["bg_video"], "dim": spec.get("dim", 0.5)}
     if spec.get("bg_img"):
         return {"type": "image", "img": spec["bg_img"], "dim": spec.get("dim", 0.36)}
     return default or {"type": "grid"}
@@ -2694,7 +2719,7 @@ THEMES = {
             fonts=None, tr={}, anim={}, radius=14, box=(30, 30, 32, 235), overlay=None, captions=None,
             grade="soft_warm", bpm=96, flat_map=True),
 }
-THEME_ID = int(os.getenv("MOTION_THEME", "6") or 6)
+THEME_ID = int(os.getenv("MOTION_THEME", "1") or 1)
 THEME = dict(THEMES[1], id=1)
 _BASE_C = dict(C)
 _PAT = {}
@@ -3143,7 +3168,7 @@ def post(f, beats, i, T, total):
 def make_thumbnail(story, images, out, ai_keys=()):
     """Ảnh bìa 1080x1920 theo mẫu edit đang dùng."""
     th = THEME
-    real = {k: v for k, v in images.items() if not str(k).startswith("_prop") and not str(k).endswith("__cut")}
+    real = {k: v for k, v in images.items() if not str(k).startswith(("_prop", "_vid")) and not str(k).endswith("__cut")}
     paths = [images.get(story.get("thumb_img"))] + [real[k] for k in real if k not in ai_keys] + list(real.values())
     bgp = next((p for p in paths if p and Path(p).exists()), None)
     if bgp:
@@ -4698,7 +4723,8 @@ class HeroSticker(El):
         self.keys = []                                # [(t, x, y, scale, thời_lượng)]
         ka = spec.get("keys_auto")
         if ka:
-            self.keys = [(beat.when({"auto": ka[0]}), W / 2, float(ka[1]), float(ka[2]), 0.6)]
+            kx = float(ka[3]) if len(ka) > 3 and ka[3] is not None else W / 2
+            self.keys = [(beat.when({"auto": ka[0]}), kx, float(ka[1]), float(ka[2]), 0.6)]
         self.top_at = beat.when(spec["top_at"], 0.4) if spec.get("top_at") is not None else None
 
     def sfx(self):
@@ -4772,24 +4798,29 @@ def expand_maphook(spec, s, E, T, title, _cue):
     keys = []
     if second:                                        # có đối tượng thứ hai: nhân vật chính lùi lên trên
         keys = [(None, W / 2, 640, 0.72, 0.6)]
+    # kiểu Người Quan Sát: vật thể 3D bật ra ngay giữa màn hình, con số chữ trắng ngay dưới;
+    # khi đối tượng chính xuất hiện, vật thể thu nhỏ bay lên góc trên trái và ở lại làm "chú thích"
     E.append({"type": "hero", "img": hook.get("img"), "icon": hook.get("icon", "banknote"), "size": 600,
-              "x": W / 2, "y": 860, "at": hero_at, "_auto": 0.17 if intro else 0.03, "top": place.get("name", ""),
-              "top_at": {"auto": 0.5}, "keys_auto": [0.55, 640, 0.72] if second else None,
-              "color": hook.get("color", "lime")})
+              "x": W / 2, "y": 860, "at": hero_at, "_auto": 0.17 if intro else 0.03,
+              "top": "" if second else place.get("name", ""), "top_at": {"auto": 0.5},
+              "keys_auto": [0.42, 300, 0.4, 190] if second else None, "color": hook.get("color", "lime")})
     if hook.get("value"):
-        E.append({"type": "title", "text": "[g]" + str(hook["value"]) + "[/g]", "y": 1270, "size": 112,
-                  "at": {"auto": 0.25 if intro else 0.1}, "out": {"auto": 0.55} if second else "end", "out_dur": 0.25})
+        E.append({"type": "title", "text": str(hook["value"]), "y": 1250, "size": 96,
+                  "at": {"auto": 0.22 if intro else 0.06}, "out": {"auto": 0.42} if second else "end", "out_dur": 0.2})
     if hook.get("label"):
-        E.append({"type": "title", "text": str(hook["label"]), "y": 1395, "size": 52, "anim": "rise",
-                  "at": {"auto": 0.3 if intro else 0.15}, "out": {"auto": 0.55} if second else "end", "out_dur": 0.25})
+        E.append({"type": "title", "text": "[g]" + str(hook["label"]) + "[/g]", "y": 1360, "size": 48, "anim": "rise",
+                  "at": {"auto": 0.28 if intro else 0.12}, "out": {"auto": 0.42} if second else "end", "out_dur": 0.2})
     for i, m in enumerate(marks):
-        at = 0.6 + 0.12 * i
-        x = W / 2 if len(marks) == 1 else (300 if i == 0 else 780)
-        E.append({"type": "hero", "img": m.get("img"), "icon": m.get("icon", "map-pin"), "size": 440 if len(marks) == 1 else 360,
-                  "x": x, "y": 1300, "at": {"auto": at}, "_auto": at, "badge": m.get("badge"),
-                  "color": m.get("color", "red")})
+        at = 0.46 + 0.2 * i
+        main = i == 0                                  # đối tượng chính: TO giữa màn hình, tên địa điểm phía trên
+        x, y = W / 2, (880 if main else 1420)
+        E.append({"type": "hero", "img": m.get("img"), "icon": m.get("icon", "map-pin"), "size": 540 if main else 380,
+                  "x": x, "y": y, "at": {"auto": at}, "_auto": at, "badge": m.get("badge"),
+                  "top": place.get("name", "") if main else "", "top_at": {"auto": at + 0.04},
+                  "color": m.get("color", "lime" if main else "red")})
         if m.get("name"):
-            E.append({"type": "title", "text": str(m["name"]), "y": 1560, "size": 46, "x": x,
+            E.append({"type": "title", "text": "[g]" + str(m["name"]) + "[/g]" if main else str(m["name"]),
+                      "y": y + (300 if main else 230), "size": 50 if main else 42, "x": x,
                       "at": {"auto": at + 0.05}, "_auto": at + 0.05})
     if pins:
         E.append({"type": "cluster", "lon": place["lon"], "lat": place["lat"], "n": int(num(pins.get("n")) or 30),
