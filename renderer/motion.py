@@ -4090,8 +4090,8 @@ class Dossier(El):
             y += r.height + 34
         self.paper = pil_to_np(paper)
         self.rows_np = [(x, yy, pil_to_np(r)) for x, yy, r in self.rows]
-        self.cues = [beat.when(it.get("cue") or {"auto": 0.15 + 0.7 * i / max(1, len(items))},
-                               0.15 + 0.7 * i / max(1, len(items))) for i, it in enumerate(items)]
+        self.cues = [beat.when(it.get("cue") or {"auto": 0.06 + 0.5 * i / max(1, len(items))},
+                               0.06 + 0.5 * i / max(1, len(items))) for i, it in enumerate(items)]
         self.rot = float(spec.get("rot", -2.5))
 
     def sfx(self):
@@ -4763,6 +4763,59 @@ class HeroSticker(El):
 ELEMENTS.update({"hero": HeroSticker})
 
 
+class MapRing(MapEl):
+    """Viền khu vực phát sáng quanh nơi xảy ra: tự vẽ dần, tô mờ bên trong, nhấp nháy nhẹ (kiểu viền quận/tỉnh)."""
+
+    def __init__(self, spec, beat):
+        super().__init__(spec, beat)
+        rng = np.random.default_rng(sum(ord(ch) * (i + 1) for i, ch in enumerate(str(spec.get("seed", "x")))) % (2 ** 31))
+        n = 64
+        ang = np.linspace(0, 2 * np.pi, n, endpoint=False)
+        noise = np.zeros(n)
+        for k, amp in ((2, 0.10), (3, 0.08), (5, 0.06), (9, 0.035)):
+            noise += amp * np.sin(k * ang + rng.uniform(0, 6.28))
+        self.shape = np.stack([np.cos(ang) * (1 + noise), np.sin(ang) * (1 + noise) * 1.08], -1)
+        self.r = float(spec.get("r", 0.3))
+
+    def sfx(self):
+        return [(self.t0, "swish")]
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        cx, cy, _ = self.lonlat(t)
+        bg = self.beat.bg
+        if not isinstance(bg, MapBG):
+            return
+        ex, ey, _ = bg.xy(self.s["lon"], self.s["lat"] + self.r, t)
+        R = math.hypot(ex - cx, ey - cy)
+        if R < 18 or R > W * 1.6:
+            return
+        fade = clamp((W * 1.6 - R) / (W * 0.5)) * (1 - pout)
+        pts = (self.shape * R + np.array([cx, cy])).astype(np.float32)
+        prog = e_io(clamp(pin / 0.9))
+        m = max(2, int(len(pts) * prog))
+        part = (pts[:m] * 4).astype(np.int32)
+        acc = C["lime"]
+        if prog >= 1:
+            ov = f.copy()
+            cv2.fillPoly(ov, [(pts * 4).astype(np.int32)], acc, cv2.LINE_AA, shift=2)
+            cv2.addWeighted(ov, 0.10 * fade, f, 1 - 0.10 * fade, 0, f)
+        glow = np.zeros((H // 4, W // 4, 3), np.uint8)
+        cv2.polylines(glow, [part // 4], prog >= 1, acc, 4, cv2.LINE_AA, shift=2)
+        glow = cv2.resize(cv2.GaussianBlur(glow, (0, 0), 3), (W, H), interpolation=cv2.INTER_LINEAR)
+        puls = 0.75 + 0.25 * math.sin(t * 5)
+        cv2.addWeighted(f, 1.0, glow, 0.9 * fade * puls, 0, f)
+        ov = f.copy()
+        cv2.polylines(ov, [part], prog >= 1, acc, 4, cv2.LINE_AA, shift=2)
+        cv2.addWeighted(ov, fade, f, 1 - fade, 0, f)
+
+
+ELEMENTS.update({"mapring": MapRing})
+
+
 def expand_maphook(spec, s, E, T, title, _cue):
     """Hook bản đồ kiểu kênh mẫu (Tình Báo Thị Trường / Người Quan Sát):
     câu mở + đường biên tự vẽ -> nhân vật/vật thể TO giữa màn hình + con số chữ lớn -> bản đồ lao xuống nơi xảy ra
@@ -4777,7 +4830,7 @@ def expand_maphook(spec, s, E, T, title, _cue):
     pins = spec.get("pins") if isinstance(spec.get("pins"), dict) else None
     in_vn = 101.5 <= lon360(place["lon"]) <= 110.5 and 8.0 <= place["lat"] <= 24.0
     hl = spec.get("highlight") or (["VNM"] if in_vn else [])
-    wide = {"lon": 106.2, "lat": 16.0, "z": 9.0} if in_vn else {"lon": place["lon"], "lat": place["lat"], "z": 7.0}
+    wide = {"lon": place["lon"], "lat": place["lat"] + (1.2 if in_vn else 2.0), "z": 13.0 if in_vn else 8.0}
     z_city = float(spec.get("z_end", 900))
     crash = {"auto": 0.28}
     s["bg"] = {"type": "map", "highlight": hl, "rot": spec.get("rot", [-4.0, -1.0]), "flag_fill": True,
@@ -4793,7 +4846,7 @@ def expand_maphook(spec, s, E, T, title, _cue):
     if intro:                                         # "HÃY TƯỞNG TƯỢNG" / "THÁNG 7/2025"
         E.append({"type": "title", "text": intro if "[" in intro else "[g]" + intro + "[/g]", "y": 860, "size": 112, "at": 0.0, "out": {"auto": 0.16},
                   "_out_auto": 0.16, "out_dur": 0.2})
-    hero_at = {"auto": 0.17} if intro else {"auto": 0.03}
+    hero_at = {"auto": 0.17} if intro else 0.0                 # vật thể có mặt ngay khung hình đầu tiên
     second = bool(marks)
     keys = []
     if second:                                        # có đối tượng thứ hai: nhân vật chính lùi lên trên
@@ -4801,15 +4854,17 @@ def expand_maphook(spec, s, E, T, title, _cue):
     # kiểu Người Quan Sát: vật thể 3D bật ra ngay giữa màn hình, con số chữ trắng ngay dưới;
     # khi đối tượng chính xuất hiện, vật thể thu nhỏ bay lên góc trên trái và ở lại làm "chú thích"
     E.append({"type": "hero", "img": hook.get("img"), "icon": hook.get("icon", "banknote"), "size": 600,
-              "x": W / 2, "y": 860, "at": hero_at, "_auto": 0.17 if intro else 0.03,
+              "x": W / 2, "y": 860, "at": hero_at, "_auto": 0.17 if intro else 0.0,
               "top": "" if second else place.get("name", ""), "top_at": {"auto": 0.5},
               "keys_auto": [0.42, 300, 0.4, 190] if second else None, "color": hook.get("color", "lime")})
     if hook.get("value"):
-        E.append({"type": "title", "text": str(hook["value"]), "y": 1250, "size": 96,
-                  "at": {"auto": 0.22 if intro else 0.06}, "out": {"auto": 0.42} if second else "end", "out_dur": 0.2})
+        E.append({"type": "title", "text": str(hook["value"]), "y": 1250, "size": 96, "cps": 60,
+                  "at": {"auto": 0.22} if intro else 0.18, "out": {"auto": 0.42} if second else "end", "out_dur": 0.2})
     if hook.get("label"):
         E.append({"type": "title", "text": "[g]" + str(hook["label"]) + "[/g]", "y": 1360, "size": 48, "anim": "rise",
-                  "at": {"auto": 0.28 if intro else 0.12}, "out": {"auto": 0.42} if second else "end", "out_dur": 0.2})
+                  "at": {"auto": 0.28} if intro else 0.45, "out": {"auto": 0.42} if second else "end", "out_dur": 0.2})
+    E.append({"type": "mapring", "lon": place["lon"], "lat": place["lat"], "r": float(spec.get("ring_r", 0.3)),
+              "seed": place.get("name", ""), "at": {"auto": 0.34}, "_auto": 0.34})
     for i, m in enumerate(marks):
         at = 0.46 + 0.2 * i
         main = i == 0                                  # đối tượng chính: TO giữa màn hình, tên địa điểm phía trên
