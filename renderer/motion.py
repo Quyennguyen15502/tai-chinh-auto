@@ -468,6 +468,9 @@ class Background:
                 self.img = cv2.convertScaleAbs(im, alpha=self.dim)
             else:
                 self.kind = "grid"
+        self.soft = False
+        if self.kind == "paper":                  # nền giấy kem / xanh xám (kiểu Người Quan Sát)
+            self.kind, self.img, self.soft = "image", paper_image(spec.get("tone", "cream")), True
         if self.kind == "grid" and THEME.get("pattern", "grid") != "grid":
             self.kind, self.img = "image", pattern_image()
 
@@ -494,6 +497,8 @@ class Background:
             while y < H:
                 cv2.line(f, (0, int(y)), (W, int(y)), C["grid"], 2)
                 y += sp
+        if getattr(self, "soft", False):
+            return cv2.addWeighted(f, 0.7, cv2.multiply(f, vignette(), scale=1 / 255), 0.3, 0)
         return cv2.multiply(f, vignette(), scale=1 / 255)
 
 
@@ -540,7 +545,8 @@ class Title(El):
         super().__init__(spec, beat)
         self.spr = text_sprite(spec["text"], size=spec.get("size", 92), kind=spec.get("font", "black"),
                                color=spec.get("color", "white"), max_w=spec.get("max_w", 940),
-                               align=spec.get("align", "center"), upper=spec.get("upper", False))
+                               align=spec.get("align", "center"), upper=spec.get("upper", False),
+                               shadow=spec.get("shadow", True))
         self.anim = theme_anim(spec.get("anim", "type"))
         self.cps = float(spec.get("cps", 38))  # ký tự / giây khi đánh máy
 
@@ -1275,6 +1281,7 @@ class MapBG:
         self.polys = load_map()
         self.sat = load_satellite()
         self.hl = set(spec.get("highlight", []))
+        self.flat = bool(spec.get("flat"))                 # bản đồ phẳng: đất xám, nước được nhấn tô cam đặc
         self.rot = spec.get("rot", [-9.0, -3.0])          # độ nghiêng máy quay: đầu cảnh -> cuối cảnh
         self.dur = max(beat.dur, 1.0)
         self.hl_at = beat.when(spec.get("outline_at", {"auto": 0.02}), 0.02)
@@ -1385,7 +1392,7 @@ class MapBG:
 
     def render(self, t, dur, _cam):
         cx, cy, z = self.cam(t)
-        sat = self.sat.get("levels") is not None
+        sat = self.sat.get("levels") is not None and not self.flat
         if sat:
             f = self.satellite(cx, cy, z, t)
             g = cv2.cvtColor(cv2.cvtColor(f, cv2.COLOR_RGB2GRAY), cv2.COLOR_GRAY2RGB)
@@ -1393,7 +1400,7 @@ class MapBG:
             f = cv2.LUT(f, _dark_lut())
         else:
             f = np.empty((H, W, 3), np.uint8)
-            f[:] = OCEAN
+            f[:] = (17, 17, 19) if self.flat else OCEAN
         rr = math.hypot(W, H) / 2 / z
         x0, x1 = cx - rr, cx + rr
         y0, y1 = cy - rr, cy + rr
@@ -1418,6 +1425,9 @@ class MapBG:
                 ov = f.copy()
                 cv2.polylines(ov, land, True, (235, 240, 245), 1, cv2.LINE_AA, shift=2)
                 cv2.addWeighted(ov, 0.35, f, 0.65, 0, f)
+            elif self.flat:
+                cv2.fillPoly(f, land, (52, 52, 55), cv2.LINE_AA, shift=2)
+                cv2.polylines(f, land, True, (78, 78, 82), 1, cv2.LINE_AA, shift=2)
             else:
                 cv2.fillPoly(f, land, LAND, cv2.LINE_AA, shift=2)
                 cv2.polylines(f, land, True, BORDER, 1, cv2.LINE_AA, shift=2)
@@ -1438,7 +1448,7 @@ class MapBG:
             if lime_polys and prog > 0.6:
                 ov = f.copy()
                 cv2.fillPoly(ov, lime_polys, C["lime"], cv2.LINE_AA, shift=2)
-                a = 0.08 * clamp((prog - 0.6) / 0.4)
+                a = (0.96 if self.flat else 0.08) * clamp((prog - 0.6) / 0.4)
                 cv2.addWeighted(ov, a, f, 1 - a, 0, f)
             glow = np.zeros((H // 4, W // 4, 3), np.uint8)
             for (iso, _), pp in zip(hls, part):
@@ -2062,17 +2072,23 @@ def _expand(spec):
             focus = spec.get("focus") or {"lon": 107.6, "lat": 15.2}
         else:
             focus = spec.get("focus") or {"lon": to["lon"] + 2.2, "lat": to["lat"] - 4.5}
+        if spec.get("flat", THEME.get("flat_map", False)):      # bản đồ phẳng: giữ cả nước trong khung, không lao sát
+            spec = {**spec, "z_to": min(float(num(spec.get("z_to")) or 13), 13.0)}
+            if domestic:
+                focus = {"lon": 106.3, "lat": 16.0}
         mid = {"lon": (fx + tx) / 2, "lat": max(fr["lat"], to["lat"]) + 4}
         r_at = spec.get("route_cue") or {"auto": 0.3}
         has_cl = bool(spec.get("clusters"))
         t_at = to.get("cue") or {"auto": 0.55}
-        s["bg"] = {"type": "map", "highlight": spec.get("highlight", ["USA", "VNM"]),
-                   "rot": spec.get("rot", [-9.0, -3.0]), "flag_fill": spec.get("flag_fill", True),
+        flat = bool(spec.get("flat", THEME.get("flat_map", False)))
+        s["bg"] = {"type": "map", "highlight": spec.get("highlight", ["USA", "VNM"]), "flat": flat,
+                   "rot": spec.get("rot", [-9.0, -3.0]) if not flat else [0.0, 0.0],
+                   "flag_fill": spec.get("flag_fill", not flat),
                    "outline_at": {"auto": 0.03}, "camera": [
             {"at": 0, "lon": fr["lon"], "lat": fr["lat"], "z": spec.get("z_from", 9 if fx != tx else 6)},
             {"at": r_at, "_auto": 0.3, "lon": mid["lon"], "lat": mid["lat"], "z": spec.get("z_mid", 5.0), "move": 0.95},
             {"at": t_at, "_auto": 0.55, "lon": focus["lon"], "lat": focus["lat"], "z": spec.get("z_to", 62), "move": 0.8}]}
-        dv = spec.get("_dive")
+        dv = spec.get("_dive") if not flat else None
         if dv:                                     # bổ nhào xuống phố bằng ảnh vệ tinh nét cao
             s["bg"]["camera"] += [
                 {"at": {"auto": 0.74}, "_auto": 0.74, "lon": dv["lon"], "lat": dv["lat"], "z": 1300, "move": 0.95},
@@ -2334,6 +2350,8 @@ def _expand(spec):
                   "size": 100, "anim": "pop", **_cue({"cue": spec.get("channel_cue")}, 1, 2, 0.4, 0.6)})
         E.append({"type": "title", "text": spec.get("note", "Thông tin tham khảo, không phải khuyến nghị đầu tư"),
                   "font": "semi", "y": 1640, "size": 28, "color": "gray", "anim": "rise", "at": {"auto": 0.5}, "_auto": 0.5})
+    elif kind in NQS_KINDS:
+        expand_nqs(spec, s, E, T, title)
     else:
         raise ValueError(f"kind lạ: {kind}")
     s["elements"] = E
@@ -2672,7 +2690,11 @@ THEMES = {
                    "xb": "Source-Black.ttf", "semi": "Source-SB.ttf"},
             tr={"whip": "spin", "whip_up": "iris", "zoom": "push_up"}, anim={"type": "mask"},
             radius=28, box=(26, 22, 30, 235), overlay="tapchi", captions=None, grade="contrast", bpm=92),
+    6: dict(name="Người Quan Sát", accent=(245, 166, 35), bg=(19, 19, 21), grid=(29, 29, 31), pattern="grid",
+            fonts=None, tr={}, anim={}, radius=14, box=(30, 30, 32, 235), overlay=None, captions=None,
+            grade="soft_warm", bpm=96, flat_map=True),
 }
+THEME_ID = int(os.getenv("MOTION_THEME", "6") or 6)
 THEME = dict(THEMES[1], id=1)
 _BASE_C = dict(C)
 _PAT = {}
@@ -2963,6 +2985,8 @@ def _lut():
             r, gg, b = con(x, 1.06), con(x, 1.06), con(x, 1.06) + 0.025
         elif g == "warm":
             r, gg, b = x * 1.03 + 0.03, x * 0.99 + 0.012, x * 0.86 + 0.01
+        elif g == "soft_warm":
+            r, gg, b = con(x, 1.04) * 1.01 + 0.01, con(x, 1.04), con(x, 1.04) * 0.95 + 0.005
         elif g == "teal":
             r, gg, b = con(x, 1.08) * 0.9, con(x, 1.08) * 1.0, con(x, 1.08) + 0.04
         elif g == "contrast":
@@ -4076,6 +4100,378 @@ class Dossier(El):
 ELEMENTS.update({"split": Split, "dossier": Dossier})
 
 
+
+# ================================================================== KIỂU "NGƯỜI QUAN SÁT" (nqs.kinhte)
+# nền giấy kem / xanh xám, dòng thời gian dọc, ô số liệu cam, vật thể trên đĩa cam, sơ đồ toả nhánh, chú thích thanh cam
+PAPER_TONES = {"cream": (236, 230, 218), "sage": (201, 211, 192), "light": (233, 232, 228), "dark": (24, 24, 26)}
+INK = (28, 28, 30)
+_PAPER = {}
+
+
+def paper_image(tone="cream"):
+    if tone in _PAPER:
+        return _PAPER[tone]
+    c = np.array(PAPER_TONES.get(tone, PAPER_TONES["cream"]), np.float32)
+    bw, bh = int(W * 1.25), int(H * 1.25)
+    rng = np.random.default_rng(5)
+    n = cv2.resize(rng.normal(0, 1, (bh // 3, bw // 3)).astype(np.float32), (bw, bh))
+    img = np.clip(c[None, None, :] + n[..., None] * 3.0, 0, 255).astype(np.uint8)
+    _PAPER[tone] = img
+    return img
+
+
+def _ink(tone):
+    return "white" if tone == "dark" else INK
+
+
+def _np(img):
+    return pil_to_np(img) if isinstance(img, Image.Image) else img
+
+
+def _alpha_over(dst, src, x, y, a=1.0):
+    """Dán RGBA src lên dst RGBA (numpy) tại (x, y)."""
+    h, w = src.shape[:2]
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(dst.shape[1], x + w), min(dst.shape[0], y + h)
+    if x1 <= x0 or y1 <= y0:
+        return
+    s = src[y0 - y:y1 - y, x0 - x:x1 - x].astype(np.float32)
+    d = dst[y0:y1, x0:x1].astype(np.float32)
+    al = s[..., 3:4] / 255 * a
+    d[..., :3] = d[..., :3] * (1 - al) + s[..., :3] * al
+    d[..., 3:4] = np.maximum(d[..., 3:4], al * 255)
+    dst[y0:y1, x0:x1] = d.astype(np.uint8)
+
+
+def _photo_card(path, w, h, border=6, color=None, radius=14):
+    """Ảnh màu bo góc, viền cam mảnh (kiểu khung ảnh của kênh)."""
+    img = Image.open(path).convert("RGB")
+    s = max(w / img.width, h / img.height)
+    img = img.resize((math.ceil(img.width * s), math.ceil(img.height * s)), Image.LANCZOS)
+    l, t = (img.width - w) // 2, max(0, (img.height - h) // 3)
+    img = img.crop((l, t, l + w, t + h))
+    out = rounded(w + border * 2, h + border * 2, radius + border, fill=col(color or "lime") + (255,))
+    mask = rounded(w, h, radius, fill=(255, 255, 255, 255)).split()[3]
+    out.paste(img, (border, border), mask)
+    sh = Image.new("RGBA", (out.width + 40, out.height + 40), (0, 0, 0, 0))
+    m = Image.new("RGBA", out.size, (0, 0, 0, 150))
+    m.putalpha(out.split()[3].point(lambda v: int(v * 0.55)))
+    sh.alpha_composite(m, (20, 30))
+    sh = sh.filter(ImageFilter.GaussianBlur(12))
+    sh.alpha_composite(out, (20, 14))
+    return sh
+
+
+def _object_img(images, key, size, icon="package", color="lime"):
+    """Vật thể đã cắt nền (ưu tiên) -> ảnh thường (khung) -> khối icon."""
+    if key and images.get(str(key) + "__cut") and Path(images[str(key) + "__cut"]).exists():
+        return prop_sprite(images, key, size, icon, color)
+    p = images.get(key) if key else None
+    if p and Path(p).exists():
+        return _photo_card(p, int(size * 0.92), int(size * 0.66))
+    return prop_fallback(icon, int(size * 0.75), color)
+
+
+class Timeline(El):
+    """Dòng thời gian dọc: trục cam mọc dần, mỗi mốc 'NĂM /' + tiêu đề + ghi chú (+ ảnh nhỏ)."""
+
+    def __init__(self, spec, beat):
+        super().__init__(spec, beat)
+        items = [it if isinstance(it, dict) else {"title": str(it)} for it in (spec.get("items") or [])][:4]
+        n = max(1, len(items))
+        self.lx = 150
+        blocks = []
+        for it in items:
+            parts = []
+            yr = str(it.get("year") or it.get("label") or "").strip()
+            if yr:
+                parts.append(text_sprite(f"[g]{yr}[/g] /", 84, "black", "white", 800, align="left").a)
+            if it.get("title"):
+                parts.append(text_sprite(it["title"], 54, "xb", "white", 800, align="left", upper=True).a)
+            if it.get("note"):
+                parts.append(text_sprite(it["note"], 38, "semi_i", (175, 175, 175), 780, align="left", shadow=False).a)
+            p = beat.images.get(it.get("img")) if it.get("img") else None
+            if p and Path(p).exists() and n <= 3:
+                try:
+                    parts.append(_np(_photo_card(p, 620, 340)))
+                except Exception:
+                    pass
+            hh = sum(x.shape[0] for x in parts) + 4 * len(parts)
+            blk = np.zeros((max(hh, 10), 880, 4), np.uint8)
+            y = 0
+            for x in parts:
+                isphoto = p is not None and x is parts[-1] and bool(it.get("img"))
+                _alpha_over(blk, x[:, :880], 0 if isphoto else -14, y)
+                y += x.shape[0] + 4
+            blocks.append(blk)
+        top, bot = 330, 1660
+        total = sum(b.shape[0] for b in blocks) + 50 * (n - 1)
+        self.sc = min(1.0, (bot - top) / max(total, 1))
+        gap = ((bot - top) - total * self.sc) / max(1, n) if total * self.sc < (bot - top) else 50 * self.sc
+        y = top + max(0, gap / 2)
+        self.items = []
+        for i, b in enumerate(blocks):
+            cue = beat.when(items[i].get("cue") or {"auto": 0.06 + 0.78 * i / n}, 0.06 + 0.78 * i / n)
+            self.items.append((y, b, cue))
+            y += b.shape[0] * self.sc + max(gap, 50 * self.sc)
+        self.y_end = y - max(gap, 50 * self.sc)
+
+    def sfx(self):
+        return [(c, "pop") for _, _, c in self.items]
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf or not self.items:
+            return
+        acc = C["lime"]
+        # trục: mọc tới mốc đang đọc
+        reach = self.items[0][0]
+        for y, b, c in self.items:
+            if t >= c - 0.25:
+                reach = y + 30
+        if t >= self.items[-1][2] + 0.4:
+            reach = self.y_end
+        y0 = int(self.items[0][0] - 60)
+        cv2.line(f, (self.lx, y0), (self.lx, int(self.y_end)), (70, 70, 72), 3, cv2.LINE_AA)
+        cv2.line(f, (self.lx, y0), (self.lx, int(reach)), acc, 4, cv2.LINE_AA)
+        for y, b, c in self.items:
+            k = clamp((t - c) / 0.4)
+            if k <= 0:
+                cv2.circle(f, (self.lx, int(y + 30)), 9, (90, 90, 90), -1, cv2.LINE_AA)
+                continue
+            r = int(16 * e_back(clamp((t - c) / 0.3)))
+            cv2.circle(f, (self.lx, int(y + 30)), r + 10, acc, 2, cv2.LINE_AA)
+            cv2.circle(f, (self.lx, int(y + 30)), max(1, r), acc, -1, cv2.LINE_AA)
+            ke = e_out(k)
+            blit(f, b, self.lx + 50 + 60 * (1 - ke), y, self.sc, ke, anchor=(0, 0))
+
+
+class StatBoxes(El):
+    """Các ô số liệu nền cam chữ trắng + chú thích bên cạnh (kiểu '72,3 TỶ  | bữa ăn mỗi ngày')."""
+
+    def __init__(self, spec, beat):
+        super().__init__(spec, beat)
+        rows = [r if isinstance(r, dict) else {"value": str(r)} for r in (spec.get("rows") or [])][:3]
+        ink = spec.get("ink", "white")
+        self.rows = []
+        n = max(1, len(rows))
+        for i, r in enumerate(rows):
+            v = _np(_txt_img(str(r.get("value", "")), 76, "black", "white", 560, upper=True))
+            lab = text_sprite(r.get("label", ""), 36, "semi", ink, 340, align="left", shadow=False).a if r.get("label") else None
+            bw, bh = v.shape[1] + 36, v.shape[0] + 6
+            box = np.zeros((bh, bw, 4), np.uint8)
+            _alpha_over(box, _np(rounded(bw, bh, 10, fill=col("lime") + (255,))), 0, 0)
+            _alpha_over(box, v, 18, 3)
+            cue = beat.when(r.get("cue") or {"auto": 0.05 + 0.6 * i / n}, 0.05 + 0.6 * i / n)
+            self.rows.append((box, lab, cue))
+
+    def sfx(self):
+        return [(c, "pop") for _, _, c in self.rows]
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        y = self.y
+        for box, lab, c in self.rows:
+            k = clamp((t - c) / 0.35)
+            if k > 0:
+                a = box.copy()
+                ww = max(1, int(a.shape[1] * e_out(k)))
+                a[:, ww:, 3] = 0
+                blit(f, a, self.x, y, 1.0, 1.0, anchor=(0, 0))
+                if lab is not None:
+                    kl = clamp((t - c - 0.2) / 0.35)
+                    blit(f, lab, self.x + box.shape[1] + 18, y + box.shape[0] / 2, 1.0, kl, anchor=(0, 0.5))
+            y += box.shape[0] + 34
+
+
+class Disc(El):
+    """Vật thể nổi trên đĩa tròn cam, dưới là trục ngang có chấm mốc + nhãn (năm)."""
+
+    def __init__(self, spec, beat):
+        super().__init__(spec, beat)
+        self.obj = _np(_object_img(beat.images, spec.get("img"), int(spec.get("size", 560)),
+                                   spec.get("icon", "package")))
+        self.r = int(spec.get("r", 250))
+        lc = "white" if spec.get("ink") == "white" else "#1c1c1e"
+        self.lab = _np(_txt_img(spec.get("label", ""), 40, "black", lc, 500)) if spec.get("label") else None
+        self.axis_y = int(spec.get("axis_y", self.y + self.r + 70))
+
+    def sfx(self):
+        return [(self.t0, "whoosh"), (self.t0 + 0.25, "pop")]
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        cx, cy = int(self.x), int(self.y)
+        ka = e_out(clamp(pin / 0.7))
+        ink = (60, 60, 60) if self.s.get("ink") != "white" else (200, 200, 200)
+        cv2.line(f, (0, self.axis_y), (int(W * ka), self.axis_y), ink, 3, cv2.LINE_AA)
+        kd = e_back(clamp(pin / 0.45), 1.4)
+        if kd > 0:
+            ov = f.copy()
+            cv2.circle(ov, (cx, cy), max(1, int(self.r * kd)), col("lime"), -1, cv2.LINE_AA)
+            cv2.addWeighted(ov, 0.95, f, 0.05, 0, f)
+        kd2 = clamp((pin - 0.35) / 0.3)
+        if kd2 > 0:
+            cv2.circle(f, (cx, self.axis_y), 14, col("lime"), -1, cv2.LINE_AA)
+            cv2.circle(f, (cx, self.axis_y), 22, ink, 2, cv2.LINE_AA)
+            if self.lab is not None:
+                blit(f, self.lab, cx, self.axis_y + 55, 1.0, kd2)
+        ko = e_back(clamp((pin - 0.15) / 0.5), 1.6)
+        if ko > 0:
+            bob = 6 * math.sin(t * 2.2)
+            blit(f, self.obj, cx, cy - 20 + bob + 120 * (1 - ko), 0.7 + 0.3 * ko, clamp((pin - 0.15) / 0.15) * (1 - pout))
+
+
+class Hub(El):
+    """Sơ đồ toả nhánh: nút tròn trung tâm (vòng cam) nối xuống 2–4 mục (vật thể/icon + nhãn)."""
+
+    def __init__(self, spec, beat):
+        super().__init__(spec, beat)
+        c = spec.get("center") or {}
+        self.c_lab = _np(_txt_img(c.get("label", ""), 40, "black", "black", 200, upper=True)) if c.get("label") else None
+        ic = icon_sprite(c.get("icon"), 120, "black") if c.get("icon") else None
+        self.c_icon = _np(ic) if ic is not None else None
+        items = [it if isinstance(it, dict) else {"label": str(it)} for it in (spec.get("items") or [])][:4]
+        n = max(1, len(items))
+        self.cy, self.iy = int(self.y), int(self.y + 560)
+        xs = [W / 2] if n == 1 else [140 + (W - 280) * i / (n - 1) for i in range(n)]
+        sz = 300 if n <= 2 else (240 if n == 3 else 200)
+        self.items = []
+        for i, it in enumerate(items):
+            img = _np(_object_img(beat.images, it.get("img"), sz, it.get("icon", "package")))
+            lab = _np(_txt_img(it.get("label", ""), 34 if n <= 3 else 30, "xb", "white", int(W / n) - 20)) if it.get("label") else None
+            cue = beat.when(it.get("cue") or {"auto": 0.18 + 0.6 * i / n}, 0.18 + 0.6 * i / n)
+            self.items.append((xs[i], img, lab, cue))
+
+    def sfx(self):
+        return [(self.t0, "pop")] + [(c, "swish") for *_, c in self.items]
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        acc = col("lime")
+        cx, cy, R = W // 2, self.cy, 120
+        for x, img, lab, c in self.items:
+            k = clamp((t - c + 0.3) / 0.45)
+            if k <= 0:
+                continue
+            ty = self.iy - img.shape[0] / 2 - 10
+            pts = []
+            for j in range(25):
+                u = j / 24 * e_io(k)
+                p0, p3 = np.array([cx, cy + R]), np.array([x, ty])
+                p1, p2 = np.array([cx, (cy + R + ty) / 2]), np.array([x, (cy + R + ty) / 2])
+                q = (1 - u) ** 3 * p0 + 3 * (1 - u) ** 2 * u * p1 + 3 * (1 - u) * u ** 2 * p2 + u ** 3 * p3
+                pts.append(q)
+            cv2.polylines(f, [np.int32(pts)], False, (230, 230, 230), 3, cv2.LINE_AA)
+        kc = e_back(clamp(pin / 0.4), 1.5)
+        if kc > 0:
+            cv2.circle(f, (cx, cy), int(R * kc), (250, 250, 250), -1, cv2.LINE_AA)
+            sweep = int(360 * clamp(pin / 0.9))
+            cv2.ellipse(f, (cx, cy), (int((R + 16) * kc), int((R + 16) * kc)), -90, 0, sweep, acc, 8, cv2.LINE_AA)
+            if self.c_icon is not None:
+                blit(f, self.c_icon, cx, cy - (18 if self.c_lab is not None else 0), kc * 0.8, kc)
+            if self.c_lab is not None:
+                blit(f, self.c_lab, cx, cy + (48 if self.c_icon is not None else 0), kc * 0.9, kc)
+        for x, img, lab, c in self.items:
+            k = clamp((t - c) / 0.4)
+            if k <= 0:
+                continue
+            blit(f, img, x, self.iy + 40 * (1 - e_out(k)), 0.6 + 0.4 * e_back(k, 1.4), clamp(k * 3) * (1 - pout))
+            if lab is not None:
+                blit(f, lab, x, self.iy + img.shape[0] / 2 + 30, 1.0, clamp((t - c - 0.2) / 0.3))
+
+
+class LowerThird(El):
+    """Chú thích góc dưới trái: thanh dọc cam + chữ trắng (kiểu lời dẫn của kênh)."""
+
+    def __init__(self, spec, beat):
+        super().__init__(spec, beat)
+        self.spr = text_sprite(spec.get("text", ""), int(spec.get("size", 50)), "xb", "white", 760, align="left").a
+
+    def sfx(self):
+        return [(self.t0, "swish")]
+
+    def draw(self, f, t, cam):
+        lf = self.life(t)
+        if not lf:
+            return
+        pin, pout = lf
+        h = self.spr.shape[0]
+        kb = e_out(clamp(pin / 0.3))
+        x, y = int(self.x), int(self.y)
+        cv2.rectangle(f, (x, int(y + h * (1 - kb) / 2)), (x + 9, int(y + h - h * (1 - kb) / 2)), col("lime"), -1)
+        k = e_out(clamp((pin - 0.12) / 0.45))
+        blit(f, self.spr, x + 22 - 40 * (1 - k), y, 1.0, k * (1 - pout), anchor=(0, 0))
+
+
+ELEMENTS.update({"timeline": Timeline, "statbox": StatBoxes, "disc": Disc, "hub": Hub, "lowerthird": LowerThird})
+NQS_KINDS = ("timeline", "stat", "disc", "hub", "quote")
+
+
+def expand_nqs(spec, s, E, T, title):
+    kind = spec["kind"]
+    if kind == "timeline":
+        s["bg"] = _bg(spec)
+        if title:
+            T(title, 200, spec.get("size", 62), out="end", at=0.02)
+        E.append({"type": "timeline", "items": spec.get("items") or [], "at": 0.0})
+    elif kind == "stat":
+        tone = spec.get("tone", "cream")
+        s["bg"] = {"type": "paper", "tone": tone}
+        ink = _ink(tone)
+        y = 330
+        if spec.get("heading"):
+            T(str(spec["heading"]), 300, spec.get("size", 150), color=ink if ink == "white" else "#1c1c1e",
+              anim="mask", upper=True, at=0.02, shadow=False)
+            y = 470
+        elif title:
+            T(title, 290, 64, color="#1c1c1e" if ink != "white" else "white", anim="rise", at=0.02, shadow=False)
+            y = 420
+        E.append({"type": "statbox", "rows": spec.get("rows") or [], "x": 90, "y": y, "at": 0.0,
+                  "ink": "#1c1c1e" if ink != "white" else "white"})
+        if spec.get("img"):
+            nr = len(spec.get("rows") or [])
+            E.append({"type": "disc", "img": spec["img"], "x": 540, "y": max(1180, y + nr * 170 + 380), "r": 0,
+                      "axis_y": 5000, "size": 620, "icon": spec.get("icon", "package"), **_cue({}, 1, 2, 0.25, 0.5)})
+    elif kind == "disc":
+        tone = spec.get("tone", "light")
+        s["bg"] = {"type": "paper", "tone": tone}
+        ink = _ink(tone)
+        if title:
+            T(title, 330, spec.get("size", 80), color="#1c1c1e" if ink != "white" else "white", anim="rise", at=0.02,
+              shadow=False)
+        E.append({"type": "disc", "img": spec.get("img"), "x": 540, "y": 900, "label": spec.get("label", ""),
+                  "icon": spec.get("icon", "package"), "ink": "white" if ink == "white" else "black", "at": 0.05})
+        if spec.get("note"):
+            E.append({"type": "title", "text": spec["note"], "y": 1500, "size": 44, "font": "semi_i", "shadow": False,
+                      "color": "#1c1c1e" if ink != "white" else "white", "anim": "rise", "max_w": 900,
+                      **_cue({"cue": spec.get("note_cue")}, 1, 2, 0.4, 0.7)})
+    elif kind == "hub":
+        s["bg"] = _bg(spec)
+        if title:
+            T(title, 260, spec.get("size", 64), out="end", at=0.02)
+        E.append({"type": "hub", "center": spec.get("center") or {}, "items": spec.get("items") or [],
+                  "y": 620, "at": 0.02})
+        if spec.get("note"):
+            E.append({"type": "title", "text": spec["note"], "y": 1560, "size": 40, "font": "semi_i", "anim": "rise",
+                      **_cue({}, 1, 2, 0.6, 0.8)})
+    elif kind == "quote":
+        s["bg"] = _bg(spec) if spec.get("bg_img") else {"type": "grid"}
+        if s["bg"].get("type") == "image":
+            s["bg"]["dim"] = spec.get("dim", 0.62)
+        E.append({"type": "lowerthird", "text": spec.get("text") or re.sub(r"\[/?\w+\]", "", title or ""),
+                  "x": 70, "y": 1180, "size": 52, "at": 0.08})
+
+
+
 # ================================================================== HOOK BẢN ĐỒ (kiểu kênh mẫu)
 def prop_fallback(icon="banknote", size=360, color="lime"):
     """Không có ảnh vật thể 3D: vẽ khối vuông nổi 3D có icon."""
@@ -4486,7 +4882,7 @@ def _compose(beats, T, total):
 
 def render_chunk(args):
     story, infos, images, ai_keys, work, f0, f1, part = args
-    apply_theme(1)
+    apply_theme(THEME_ID)
     OV.update(story.get("_ov", {}))
     beats, total = make_beats(story, infos, images, ai_keys, work)
     tmp, out = work / f"part{part:02d}.tmp.mp4", work / f"part{part:02d}.mp4"
@@ -4558,7 +4954,7 @@ def prepare(story, work, images, use_tts=True):
 
 def build(story, work, images, out_path, use_tts=True, workers=2, ai_keys=()):
     ensure_fonts()
-    apply_theme(1)   # chỉ dùng kiểu edit gốc "Tình Báo" (bản đồ vệ tinh)
+    apply_theme(THEME_ID)   # 6 = kiểu "Người Quan Sát" (cam), 1 = "Tình Báo" (xanh chanh)
     story = ensure_map_intro(trim_story(story))
     import datetime as _dt
     OV.update(channel=story.get("channel_name") or "Quyền Xây Dòng Tiền", series=story.get("series") or "",

@@ -155,6 +155,12 @@ def add_props(script):
     keys = []
     imgs = script.setdefault("images", {})
     for bi, b in enumerate(script.get("beats", [])):
+        if b.get("kind") in ("disc", "stat") and b.get("prop") and len(keys) < 6:
+            k = f"_prop{bi}_d"
+            imgs[k] = {"ai": PROP_TMPL.format(d=str(b["prop"])[:160])}
+            b["img"] = k
+            keys.append(k)
+            continue
         if b.get("kind") != "map":
             continue
         items = []
