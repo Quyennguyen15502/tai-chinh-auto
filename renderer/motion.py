@@ -1160,13 +1160,14 @@ def tile_url():
     """Nguồn ảnh vệ tinh độ phân giải cao (tới mức phố). Mapbox cần MAPBOX_TOKEN; hoặc MAP_TILE_URL tuỳ chọn."""
     tok = os.getenv("MAPBOX_TOKEN", "").strip()
     if tok:
-        return ("https://api.mapbox.com/styles/v1/mapbox/satellite-v9/tiles/256/{z}/{x}/{y}?access_token=" + tok,
+        return ("https://api.mapbox.com/styles/v1/mapbox/satellite-v9/tiles/256/{z}/{x}/{y}@2x?access_token=" + tok,
                 "© Mapbox © Maxar")
     u = os.getenv("MAP_TILE_URL", "").strip()
     return (u, os.getenv("MAP_TILE_CREDIT", "")) if u else (None, "")
 
 
-DIVE_LAYERS = ((9, 8), (12, 10), (14, 12))       # (mức zoom, số ô mỗi chiều)
+DIVE_LAYERS = ((6, 8), (8, 8), (10, 8), (12, 8), (14, 8))   # (mức zoom, số ô mỗi chiều): mỗi tầng nét gấp 4 tầng trước
+TS = 512                                          # ô @2x: 512px cho cùng vùng của ô 256px -> nét gấp đôi
 
 
 def _grade_sat(img):
@@ -1175,7 +1176,9 @@ def _grade_sat(img):
     lab = cv2.cvtColor(img, cv2.COLOR_RGB2LAB)
     lab[..., 0] = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8)).apply(lab[..., 0])
     img = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
-    return cv2.convertScaleAbs(img, alpha=0.92, beta=4)
+    img = cv2.convertScaleAbs(img, alpha=0.95, beta=4)
+    soft = cv2.GaussianBlur(img, (0, 0), 1.2)                   # làm nét nhẹ (unsharp) cho rõ mái nhà, đường phố
+    return cv2.addWeighted(img, 1.45, soft, -0.45, 0)
 
 
 def fix_place(p):
@@ -1208,6 +1211,11 @@ def fetch_detail(story):
     from concurrent.futures import ThreadPoolExecutor
     d = sat_dir()
     d.mkdir(parents=True, exist_ok=True)
+    for old in d.glob("D*_*.npy"):            # dọn lớp nét cao cũ, tránh phình bộ nhớ đệm
+        try:
+            old.unlink()
+        except Exception:
+            pass
     details = []
     for bi, b in enumerate(story["beats"]):
         if b.get("kind") != "map" or b.get("dive") is False:
@@ -1223,8 +1231,8 @@ def fetch_detail(story):
             gx = (lon + 180.0) / 360.0 * N
             gy = (1 - math.log(math.tan(math.radians(lat)) + 1 / math.cos(math.radians(lat))) / math.pi) / 2 * N
             tx0, ty0 = int(gx - n / 2), int(gy - n / 2)
-            mos = np.full((n * 256, n * 256, 3), 40, np.uint8)
-            valid = np.zeros((n * 256, n * 256), np.uint8)
+            mos = np.full((n * TS, n * TS, 3), 40, np.uint8)
+            valid = np.zeros((n * TS, n * TS), np.uint8)
 
             def get(ij):
                 i, j = ij
@@ -1235,7 +1243,9 @@ def fetch_detail(story):
                         if r.ok and len(r.content) > 500:
                             a = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
                             if a is not None:
-                                return i, j, cv2.cvtColor(cv2.resize(a, (256, 256)), cv2.COLOR_BGR2RGB)
+                                if a.shape[0] != TS:
+                                    a = cv2.resize(a, (TS, TS), interpolation=cv2.INTER_CUBIC)
+                                return i, j, cv2.cvtColor(a, cv2.COLOR_BGR2RGB)
                     except Exception:
                         pass
                 return i, j, None
@@ -1243,14 +1253,14 @@ def fetch_detail(story):
             with ThreadPoolExecutor(max_workers=12) as ex:
                 for i, j, a in ex.map(get, [(i, j) for i in range(n) for j in range(n)]):
                     if a is not None:
-                        mos[j * 256:(j + 1) * 256, i * 256:(i + 1) * 256] = a
-                        valid[j * 256:(j + 1) * 256, i * 256:(i + 1) * 256] = 255
+                        mos[j * TS:(j + 1) * TS, i * TS:(i + 1) * TS] = a
+                        valid[j * TS:(j + 1) * TS, i * TS:(i + 1) * TS] = 255
                         got += 1
             if got < n * n * 0.8:
                 print(f"  ảnh vệ tinh nét cao Z{Z}: chỉ tải được {got}/{n * n} ô, bỏ")
                 continue
             mos = _grade_sat(mos)
-            R = N * 256 / 360.0                    # điểm ảnh / độ
+            R = N * TS / 360.0                     # điểm ảnh / độ
             fn = f"D{bi}_{Z}"
             lv, vm = mos, valid
             for k in range(3):
@@ -1259,9 +1269,9 @@ def fetch_detail(story):
                 lv = cv2.resize(lv, (lv.shape[1] // 2, lv.shape[0] // 2), interpolation=cv2.INTER_AREA)
                 vm = cv2.resize(vm, (vm.shape[1] // 2, vm.shape[0] // 2), interpolation=cv2.INTER_AREA)
             details.append({"file": fn, "lon0": tx0 * 360.0 / N - 180.0, "my0": (ty0 - N / 2) * 360.0 / N,
-                            "R": R, "w": n * 256, "h": n * 256})
+                            "R": R, "w": n * TS, "h": n * TS})
             ok_layers += 1
-        if ok_layers >= 2:
+        if ok_layers >= 3:
             b["_dive"] = {"lon": lon, "lat": lat, "name": p.get("name", "")}
     meta_p = d / "meta.json"
     m = json.loads(meta_p.read_text()) if meta_p.exists() else {}
