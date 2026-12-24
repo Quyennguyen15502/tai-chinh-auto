@@ -1196,6 +1196,7 @@ def fetch_detail(story):
             gy = (1 - math.log(math.tan(math.radians(lat)) + 1 / math.cos(math.radians(lat))) / math.pi) / 2 * N
             tx0, ty0 = int(gx - n / 2), int(gy - n / 2)
             mos = np.full((n * 256, n * 256, 3), 40, np.uint8)
+            valid = np.zeros((n * 256, n * 256), np.uint8)
 
             def get(ij):
                 i, j = ij
@@ -1215,6 +1216,7 @@ def fetch_detail(story):
                 for i, j, a in ex.map(get, [(i, j) for i in range(n) for j in range(n)]):
                     if a is not None:
                         mos[j * 256:(j + 1) * 256, i * 256:(i + 1) * 256] = a
+                        valid[j * 256:(j + 1) * 256, i * 256:(i + 1) * 256] = 255
                         got += 1
             if got < n * n * 0.8:
                 print(f"  ảnh vệ tinh nét cao Z{Z}: chỉ tải được {got}/{n * n} ô, bỏ")
@@ -1222,10 +1224,12 @@ def fetch_detail(story):
             mos = _grade_sat(mos)
             R = N * 256 / 360.0                    # điểm ảnh / độ
             fn = f"D{bi}_{Z}"
-            lv = mos
+            lv, vm = mos, valid
             for k in range(3):
                 np.save(d / f"{fn}_{k}.npy", lv)
+                np.save(d / f"{fn}_m{k}.npy", vm)
                 lv = cv2.resize(lv, (lv.shape[1] // 2, lv.shape[0] // 2), interpolation=cv2.INTER_AREA)
+                vm = cv2.resize(vm, (vm.shape[1] // 2, vm.shape[0] // 2), interpolation=cv2.INTER_AREA)
             details.append({"file": fn, "lon0": tx0 * 360.0 / N - 180.0, "my0": (ty0 - N / 2) * 360.0 / N,
                             "R": R, "w": n * 256, "h": n * 256})
             ok_layers += 1
@@ -1254,6 +1258,10 @@ def load_satellite():
     for dt_ in m.get("details", []):
         try:
             dt_ = dict(dt_, lv=[np.load(d / f"{dt_['file']}_{k}.npy", mmap_mode="r") for k in range(3)])
+            try:
+                dt_["vm"] = [np.load(d / f"{dt_['file']}_m{k}.npy", mmap_mode="r") for k in range(3)]
+            except Exception:
+                dt_["vm"] = None
             dets.append(dt_)
         except Exception:
             pass
@@ -1364,6 +1372,9 @@ class MapBG:
                 mk = np.zeros((h2, w2), np.uint8)
                 e = max(8, w2 // 14)
                 mk[e:h2 - e, e:w2 - e] = 255
+                if dt_.get("vm") is not None:             # ô ảnh tải hỏng -> không phủ (tránh mảng đen)
+                    vmk = cv2.erode(np.ascontiguousarray(dt_["vm"][k]), np.ones((9, 9), np.uint8))
+                    mk = cv2.min(mk, vmk)
                 self._dmask[key] = cv2.GaussianBlur(mk, (0, 0), e / 2.5)
             al = cv2.warpAffine(self._dmask[key], Md, (W, H), flags=cv2.INTER_LINEAR,
                                 borderMode=cv2.BORDER_CONSTANT, borderValue=0)
@@ -1412,7 +1423,9 @@ class MapBG:
                 cv2.fillPoly(f, land, LAND, cv2.LINE_AA, shift=2)
                 cv2.polylines(f, land, True, BORDER, 1, cv2.LINE_AA, shift=2)
         prog = clamp((t - self.hl_at) / 1.1)                         # viền tự vẽ dần
-        if hls and prog > 0:
+        ofade = clamp((95.0 - z) / 55.0)        # xuống tới thành phố: đường biên thô (1:50 triệu) mờ dần, tránh vệt lệch
+        if hls and prog > 0 and ofade > 0:
+            f0 = f.copy()
             flag_polys = [(iso, sp) for iso, sp in hls if iso in self.flagfill]
             lime_polys = [sp for iso, sp in hls if iso not in self.flagfill]
             for iso, sp in flag_polys:                                  # nước ngoài: phủ cờ + bóng nổi 3D
@@ -1437,6 +1450,8 @@ class MapBG:
             for (iso, _), pp in zip(hls, part):
                 colr = (245, 245, 245) if iso in self.flagfill else C["lime"]
                 cv2.polylines(f, [pp], prog >= 1, colr, 3 if z > 20 else 2, cv2.LINE_AA, shift=2)
+            if ofade < 1:
+                f = cv2.addWeighted(f, ofade, f0, 1 - ofade, 0)
         f = np.clip(f.astype(np.int16) + self.grain[..., None], 0, 255).astype(np.uint8)
         if getattr(self, "detail_on", False) and self.sat.get("credit"):
             cv2.putText(f, self.sat["credit"], (24, H - 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 200, 200), 1,
@@ -2235,7 +2250,7 @@ def _expand(spec):
         L, R = spec["left"], spec["right"]
         if title:
             T(title, 470, spec.get("size", 66), out="end")
-        lc, rc = {"at": 0.1}, _cue(R, 1, 2, 0.05, 0.5)   # ô trái hiện ngay khi vào cảnh, tránh khung trống
+        lc, rc = {"at": 0.1}, {"at": {"auto": 0.3}, "_auto": 0.3}   # ô trái hiện ngay khi vào cảnh, tránh khung trống
         E.append({"type": "box", "caption": L.get("caption", ""), "label": L["label"], "x": 282, "y": 820, "w": 450,
                   "size": 124, "color": L.get("color", "lime"), **lc})
         E.append({"type": "title", "text": "VS", "y": 835, "size": 64, "color": "gray", "anim": "pop", **lc, "dt": 0.4})
@@ -4268,10 +4283,16 @@ class HeroSticker(El):
         self.top = text_sprite(spec["top"], size=60, kind="black", color="white", shadow=True) if spec.get("top") else None
         self.badge = None
         if spec.get("badge"):
-            b = Image.new("RGBA", (170, 170), (0, 0, 0, 0))
-            ImageDraw.Draw(b).ellipse((6, 6, 164, 164), fill=col(spec.get("badge_color", "red")) + (240,))
-            t_ = text_sprite(str(spec["badge"]), size=60, kind="black", color="white").a
-            b.alpha_composite(Image.fromarray(t_), (85 - t_.shape[1] // 2, 85 - t_.shape[0] // 2))
+            txt = str(spec["badge"]).upper()[:12]
+            t_ = text_sprite(txt, size=60 if len(txt) <= 3 else 46, kind="black", color="white").a
+            bw = max(170, t_.shape[1] + 70)                # chữ dài -> huy hiệu dạng viên thuốc, không bị cắt
+            b = Image.new("RGBA", (bw, 170), (0, 0, 0, 0))
+            d_ = ImageDraw.Draw(b)
+            if bw == 170:
+                d_.ellipse((6, 6, 164, 164), fill=col(spec.get("badge_color", "red")) + (240,))
+            else:
+                d_.rounded_rectangle((6, 40, bw - 6, 130), 45, fill=col(spec.get("badge_color", "red")) + (240,))
+            b.alpha_composite(Image.fromarray(t_), (bw // 2 - t_.shape[1] // 2, 85 - t_.shape[0] // 2))
             self.badge = pil_to_np(b)
         self.keys = []                                # [(t, x, y, scale, thời_lượng)]
         ka = spec.get("keys_auto")
