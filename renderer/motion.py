@@ -4085,7 +4085,8 @@ def prop_fallback(icon="banknote", size=360, color="lime"):
     d.rounded_rectangle((30, 30, 30 + s, 30 + s * 0.8), 40, fill=c + (255,))
     ic = icon_sprite(icon, int(s * 0.42), "black")
     if ic is not None:
-        im = Image.fromarray(ic.a)
+        im = ic if isinstance(ic, Image.Image) else Image.fromarray(getattr(ic, "a", ic))
+        im = im.convert("RGBA")
         img.alpha_composite(im, (int(30 + s / 2 - im.width / 2), int(30 + s * 0.4 - im.height / 2)))
     sh = Image.new("RGBA", img.size, (0, 0, 0, 0))
     ImageDraw.Draw(sh).ellipse((40, s * 0.8 + 50, s + 20, s * 0.8 + 86), fill=(0, 0, 0, 150))
